@@ -475,9 +475,12 @@ public struct TranslationPipeline: Sendable {
                 role: "主控", validate: Self.plannerValidationError, onEvent: onEvent
             )
             var merged = previous ?? TranslationGuide()
+            var lockedNames: [String: String] = [:]
+            lockPlannerNames(in: &merged, to: &lockedNames)
             for index in start..<end {
                 let window = windows[index]
-                guard let draft = state.pendingDrafts?.removeValue(forKey: index) else { throw TranslationPipelineError.missingGuide }
+                guard var draft = state.pendingDrafts?.removeValue(forKey: index) else { throw TranslationPipelineError.missingGuide }
+                lockPlannerNames(in: &draft, to: &lockedNames)
                 merged = mergeGuide(existing: merged, update: draft, source: window.text, sectionIDs: Set(window.sections.map(\.id)))
                 state.completedWindows.append(plannerEvidence(window))
             }
@@ -496,10 +499,13 @@ public struct TranslationPipeline: Sendable {
                 for alias in character.aliases where !alias.source.isEmpty && !alias.target.isEmpty {
                     if merged.characters.contains(where: { $0.source == alias.source || $0.aliases.contains(where: { $0.source == alias.source }) }) { continue }
                     if (start..<end).contains(where: { containsSource(alias.source, in: windows[$0].text) }) {
-                        merged.characters[index].aliases.append(alias)
+                        var resolved = alias
+                        resolved.target = lockedNames[alias.source.lowercased()] ?? alias.target
+                        merged.characters[index].aliases.append(resolved)
                     }
                 }
             }
+            lockPlannerNames(in: &merged, to: &lockedNames)
             state.mergedGuide = merged
             state.nextFileIndex = end < windows.count ? windows[end].fileIndex : job.sourceFiles.count
             state.nextOffset = end < windows.count ? windows[end].startOffset : 0
@@ -514,6 +520,28 @@ public struct TranslationPipeline: Sendable {
             try await store.save(job)
             onEvent(.snapshot(jobID: jobID, role: "主控"))
             start = end
+        }
+    }
+
+    private func lockPlannerNames(in guide: inout TranslationGuide, to names: inout [String: String]) {
+        func target(for source: String, proposed: String) -> String {
+            let key = source.lowercased()
+            if let locked = names[key] { return locked }
+            if !proposed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { names[key] = proposed }
+            return proposed
+        }
+        for index in guide.characters.indices {
+            var character = guide.characters[index]
+            character.target = target(for: character.source, proposed: character.target)
+            for offset in character.aliases.indices {
+                let alias = character.aliases[offset]
+                character.aliases[offset].target = target(for: alias.source, proposed: alias.target)
+            }
+            guide.characters[index] = character
+        }
+        for index in guide.terms.indices {
+            let term = guide.terms[index]
+            guide.terms[index].target = target(for: term.source, proposed: term.target)
         }
     }
 

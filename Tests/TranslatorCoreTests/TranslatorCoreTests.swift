@@ -1022,6 +1022,32 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(decoded.settings, settings)
     }
 
+    func testParallelPlannerKeepsFirstLockedNameAcrossGlossaryAndCharacters() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport { user in
+            guard user.contains("专名译法暂定") else { return nil }
+            var guide = plannerTestGuide()
+            if user.contains("first.txt") {
+                guide.terms = [.init(source: "灯守", target: "守灯人")]
+            } else {
+                guide.characters = [.init(source: "灯守", target: "灯之卫士")]
+            }
+            return plannerTestJSON(guide)
+        }
+        let settings = AppSettings(provider: .vllm, concurrentRequests: 2, pauseAfterOverview: true)
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+        let sources = [SourceDocument(name: "first.txt", text: "灯守が来た。"), SourceDocument(name: "second.txt", text: "灯守は笑った。")]
+        let job = try await pipeline.createJob(name: "Glossary", sources: sources, series: true, settings: settings)
+        let planned = try await pipeline.run(jobID: job.id, settings: settings)
+        let guide = try XCTUnwrap(planned.guide)
+        let glossary = PromptBuilder.relevantGlossary(in: "灯守", guide: guide)
+        XCTAssertEqual(guide.characters.first?.target, "守灯人")
+        XCTAssertEqual(guide.terms.first?.target, "守灯人")
+        XCTAssertEqual(Set(glossary.map(\.target)), ["守灯人"])
+    }
+
     func testCompactPlannerSynthesisRetainsReadingGuidance() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
