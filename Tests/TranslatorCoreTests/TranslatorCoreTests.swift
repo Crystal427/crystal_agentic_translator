@@ -939,6 +939,17 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertTrue(restored.sentenceAlignedTranslation)
     }
 
+    func testAlignedSentencesSpanTextWrapsAndKeepParagraphBreaks() {
+        let source = "第一章\r\n僕は昨日\r\n彼女と話した。次の日は雨だった。\r\n\r\n　窓の外を見た。"
+        let plan = AlignedSentencePlan(source: source, language: "日语")
+        XCTAssertEqual(plan.sentences.map(\.source), ["第一章", "僕は昨日\r\n彼女と話した。", "次の日は雨だった。", "窓の外を見た。"])
+        let response = AlignedSentencePlan.Response(sentences: [
+            .init(id: 1, translation: "第一章"), .init(id: 2, translation: "我昨天和她聊过。"),
+            .init(id: 3, translation: "第二天是雨天。"), .init(id: 4, translation: "我望向窗外。")
+        ])
+        XCTAssertEqual(plan.assemble(response).text, "第一章\r\n我昨天和她聊过。第二天是雨天。\r\n\r\n　我望向窗外。")
+    }
+
     func testSentenceAlignedTranslationRetriesInvalidIDsAndReviewsNumberedPairs() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

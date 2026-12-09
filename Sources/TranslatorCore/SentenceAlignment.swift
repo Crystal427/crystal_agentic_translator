@@ -32,30 +32,43 @@ struct AlignedSentencePlan {
         var separators: [String] = []
         var pendingWhitespace = ""
 
-        func add(_ segment: Substring) {
+        func add(_ segment: Substring, joinsPrevious: Bool = false) {
             guard let first = segment.firstIndex(where: { !$0.isWhitespace }),
                   let last = segment.lastIndex(where: { !$0.isWhitespace }) else {
                 pendingWhitespace += segment
                 return
             }
             let end = segment.index(after: last)
-            separators.append(pendingWhitespace + segment[..<first])
-            sentences.append(Sentence(id: sentences.count + 1, source: String(segment[first..<end])))
+            let gap = pendingWhitespace + segment[..<first]
+            if joinsPrevious, let previous = sentences.last {
+                sentences[sentences.count - 1] = Sentence(id: previous.id, source: previous.source + gap + segment[first..<end])
+            } else {
+                separators.append(gap)
+                sentences.append(Sentence(id: sentences.count + 1, source: String(segment[first..<end])))
+            }
             pendingWhitespace = String(segment[end...])
         }
 
         var previousLineEnd = source.startIndex
+        var previousLineContinues = false
         source.enumerateSubstrings(in: source.startIndex..<source.endIndex, options: [.byLines, .substringNotRequired]) {
             _, range, _, _ in
             pendingWhitespace += source[previousLineEnd..<range.lowerBound]
             let line = String(source[range])
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isSectionMarker = TextChunker.isSectionHeading(trimmed) || TextChunker.isSectionDivider(trimmed)
+            // A single break in an unfinished line may be a TXT wrap. Keep paragraph indentation and dialogue starts.
+            let joinsPrevious = previousLineContinues && !isSectionMarker
+                && pendingWhitespace.filter(\.isNewline).count == 1
+                && line.first.map { !$0.isWhitespace && !"「『“\"‘（(".contains($0) } == true
             tokenizer.string = line
             var cursor = line.startIndex
             for token in tokenizer.tokens(for: line.startIndex..<line.endIndex) {
-                add(line[cursor..<token.upperBound])
+                add(line[cursor..<token.upperBound], joinsPrevious: joinsPrevious && cursor == line.startIndex)
                 cursor = token.upperBound
             }
-            add(line[cursor...])
+            add(line[cursor...], joinsPrevious: joinsPrevious && cursor == line.startIndex)
+            previousLineContinues = !isSectionMarker && trimmed.last.map { !"。！？!?．.」』”’\"…".contains($0) } == true
             previousLineEnd = range.upperBound
         }
         pendingWhitespace += source[previousLineEnd...]

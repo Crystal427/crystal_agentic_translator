@@ -155,7 +155,7 @@ public enum TextChunker {
         return result
     }
 
-    private static func isSectionHeading(_ value: String) -> Bool {
+    static func isSectionHeading(_ value: String) -> Bool {
         guard !value.isEmpty else { return false }
         let patterns = [
             #"^第[0-9０-９一二三四五六七八九十百千〇零]+[章节節話回夜幕].*$"#,
@@ -166,7 +166,7 @@ public enum TextChunker {
         return patterns.contains { value.range(of: $0, options: [.regularExpression, .caseInsensitive]) != nil }
     }
 
-    private static func isSectionDivider(_ value: String) -> Bool {
+    static func isSectionDivider(_ value: String) -> Bool {
         let marks = Array(value.filter { !$0.isWhitespace })
         guard marks.count >= 3 else { return false }
         return marks.allSatisfy { "*＊◇◆※—─━=－ｰー".contains($0) }
