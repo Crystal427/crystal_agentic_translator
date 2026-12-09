@@ -525,13 +525,20 @@ public struct TranslationPipeline: Sendable {
         let jobID = job.id
         let total = job.chunks.count
         try await withThrowingTaskGroup(of: (Int, ChunkReview).self) { group in
-            var pending = indices.makeIterator()
+            var pending = indices.filter {
+                guard let attempt = job.chunks[$0].latestAttempt else { return false }
+                return attempt.review == nil
+            }
+            let round = Set(pending.map { job.chunks[$0].index })
             var active = 0
             while true {
                 try Task.checkCancellation()
-                while active < settings.requestConcurrency, let index = pending.next() {
+                while active < settings.requestConcurrency, let offset = pending.firstIndex(where: {
+                    canReview(job.chunks[$0], in: job, round: round)
+                }) {
+                    let index = pending.remove(at: offset)
                     let chunk = job.chunks[index]
-                    guard let attempt = chunk.latestAttempt, attempt.review == nil else { continue }
+                    guard let attempt = chunk.latestAttempt else { continue }
                     let previous = previousTranslation(for: chunk, in: job)
                     job.chunks[index].status = .reviewing
                     group.addTask {
@@ -817,9 +824,20 @@ public struct TranslationPipeline: Sendable {
         TranslationTextMetrics.containsSource(term, in: source)
     }
 
+    private func previousChunk(for chunk: TranslationChunk, in job: TranslationJob) -> TranslationChunk? {
+        job.chunks.filter { $0.fileIndex == chunk.fileIndex && $0.index < chunk.index }.max { $0.index < $1.index }
+    }
+
     private func previousTranslation(for chunk: TranslationChunk, in job: TranslationJob) -> String {
-        guard let previous = job.chunks.filter({ $0.fileIndex == chunk.fileIndex && $0.index < chunk.index }).max(by: { $0.index < $1.index }) else { return "" }
+        guard let previous = previousChunk(for: chunk, in: job) else { return "" }
         return previous.finalTranslation.isEmpty ? (previous.latestAttempt?.translation ?? "") : previous.finalTranslation
+    }
+
+    private func canReview(_ chunk: TranslationChunk, in job: TranslationJob, round: Set<Int>) -> Bool {
+        guard let previous = previousChunk(for: chunk, in: job), round.contains(previous.index),
+              let draft = previous.latestAttempt, draft.review == nil else { return true }
+        // A first review has only one candidate. A retry can replace the preceding text used to check overlap.
+        return previous.attempts.count == 1 && (previous.finalTranslation.isEmpty || previous.finalTranslation == draft.translation)
     }
 
     private func bestAttempt(for chunk: TranslationChunk, startingAt index: Int) -> TranslationAttempt? {

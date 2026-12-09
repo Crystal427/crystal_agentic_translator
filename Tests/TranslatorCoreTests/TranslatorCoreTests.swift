@@ -958,6 +958,32 @@ final class PersistenceAndPipelineTests: XCTestCase {
         }
     }
 
+    func testParallelReviewWaitsForPrecedingRetryBeforeCheckingOverlap() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let settings = AppSettings(provider: .vllm, concurrentRequests: 2, passScore: 95, maxRetries: 0)
+        let source = SourceDocument(name: "story.txt", text: "First. Second.")
+        let repeated = "沿着河堤走到天亮时她才发现两岸浅浅的积雪已经渐渐消融"
+        let old = TranslationAttempt(translation: "旧候选。", review: TranslationReview(verdict: "revise", score: 60))
+        let chunks = [
+            TranslationChunk(index: 0, fileIndex: 0, fileName: source.name, source: "First.", status: .translated,
+                             attempts: [old, TranslationAttempt(translation: repeated)], finalTranslation: old.translation),
+            TranslationChunk(index: 1, fileIndex: 0, fileName: source.name, source: "Second.", status: .translated,
+                             attempts: [TranslationAttempt(translation: repeated + "。")])
+        ]
+        var job = TranslationJob(name: "Overlap", series: false, sourceFiles: [source], chunks: chunks)
+        job.guide = TranslationGuide(titleZh: "测试", sourceLanguage: "英语")
+        try await store.save(job)
+        let transport = MockLMStudioTransport()
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+        let finished = try await pipeline.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(finished.chunks.map(\.status), [.done, .flagged])
+        XCTAssertTrue(finished.chunks[1].latestAttempt?.review?.automaticChecks.contains(where: {
+            $0.message.contains("上一片段译文末尾重复")
+        }) == true)
+    }
+
     func testPausingParallelReviewPreservesCompletedWorkAndResumesUnfinishedReview() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
