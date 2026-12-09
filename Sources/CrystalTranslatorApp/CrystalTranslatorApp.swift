@@ -4,11 +4,13 @@ import TranslatorCore
 private enum SettingsInputError: LocalizedError {
     case missingModel
     case invalidContext
+    case blankSource(String)
 
     var errorDescription: String? {
         switch self {
         case .missingModel: "请先在设置中选择模型，或填写服务提供的模型 ID。"
         case .invalidContext: "请在设置中填写有效的模型上下文（1,024 至 2,000,000 tokens）。"
+        case .blankSource(let name): "「\(name)」没有正文。请移除该文件或补齐内容，再创建任务。"
         }
     }
 }
@@ -320,6 +322,9 @@ final class TranslatorAppModel {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 let text = try TextProcessor.decode(Data(contentsOf: url))
+                guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    throw SettingsInputError.blankSource(url.lastPathComponent)
+                }
                 sources.append(SourceDocument(name: url.lastPathComponent, text: text))
             }
             guard !sources.isEmpty else { return false }
