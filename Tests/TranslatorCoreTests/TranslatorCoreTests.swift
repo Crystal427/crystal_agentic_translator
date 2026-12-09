@@ -1796,7 +1796,8 @@ final class URLSessionTransportIntegrationTests: XCTestCase {
         let port = try server.start()
         defer { server.stop() }
         let client = LMStudioClient(baseURL: "http://127.0.0.1:\(port)", provider: .vllm)
-        let response = try await client.chat(model: "reasoning-model", prompt: ChatPrompt(system: "Translate.", user: "Hello."),
+        let source = String(repeating: "日本語の長編小説。", count: 1_000)
+        let response = try await client.chat(model: "reasoning-model", prompt: ChatPrompt(system: "Translate.", user: source),
                                              temperature: 0.3, maxTokens: nil, contextLength: 128_000)
 
         XCTAssertEqual(response.reasoning.count, 20_480)
@@ -2239,10 +2240,7 @@ private final class LocalSSEHTTPServer: @unchecked Sendable {
         listener.newConnectionHandler = { [weak self] connection in
             guard let self else { connection.cancel(); return }
             connection.start(queue: self.queue)
-            connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { _, _, _, error in
-                guard error == nil else { connection.cancel(); return }
-                self.sendNext(connection, index: 0)
-            }
+            self.receiveRequest(connection, buffered: Data())
         }
     }
 
@@ -2256,11 +2254,39 @@ private final class LocalSSEHTTPServer: @unchecked Sendable {
 
     deinit { listener.cancel() }
 
+    private func receiveRequest(_ connection: NWConnection, buffered: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, complete, error in
+            guard let self, error == nil else { connection.cancel(); return }
+            let request = buffered + (data ?? Data())
+            if let boundary = request.range(of: Data("\r\n\r\n".utf8)) {
+                let headers = String(decoding: request[..<boundary.lowerBound], as: UTF8.self)
+                let contentLength = headers.components(separatedBy: "\r\n").compactMap { line -> Int? in
+                    let parts = line.split(separator: ":", maxSplits: 1)
+                    guard parts.count == 2, parts[0].lowercased() == "content-length" else { return nil }
+                    return Int(parts[1].trimmingCharacters(in: .whitespaces))
+                }.first ?? 0
+                if request.count - boundary.upperBound >= contentLength {
+                    self.sendNext(connection, index: 0)
+                    return
+                }
+            }
+            if complete { connection.cancel() } else { self.receiveRequest(connection, buffered: request) }
+        }
+    }
+
     private func sendNext(_ connection: NWConnection, index: Int) {
-        guard responseFragments.indices.contains(index) else { connection.cancel(); return }
-        connection.send(content: responseFragments[index], completion: .contentProcessed { [weak self] error in
+        let last = index == responseFragments.count - 1
+        connection.send(content: responseFragments[index], contentContext: last ? .finalMessage : .defaultMessage,
+                        isComplete: true, completion: .contentProcessed { [weak self] error in
             guard error == nil, let self else { connection.cancel(); return }
-            self.sendNext(connection, index: index + 1)
+            if last {
+                // Let the client consume the final response and close its side of the connection.
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { _, _, _, _ in
+                    connection.cancel()
+                }
+            } else {
+                self.sendNext(connection, index: index + 1)
+            }
         })
     }
 }
