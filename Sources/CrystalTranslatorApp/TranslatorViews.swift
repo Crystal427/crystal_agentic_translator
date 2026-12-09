@@ -460,12 +460,12 @@ private struct ProgressDashboard: View {
         outputs.first(where: { $0.id == selection }) ?? outputs.last(where: \.isInProgress) ?? outputs.last
     }
 
-    private func outputPicker(_ title: String, outputs: [ChunkModelOutput], selection: Binding<Int?>, unit: String = "段") -> some View {
+    private func outputPicker(_ title: String, outputs: [ChunkModelOutput], selection: Binding<Int?>, unit: String = "段", automaticLabel: String = "自动") -> some View {
         let availableSelection = Binding<Int?> {
             outputs.contains(where: { $0.id == selection.wrappedValue }) ? selection.wrappedValue : nil
         } set: { selection.wrappedValue = $0 }
         return Picker(title, selection: availableSelection) {
-            Text("自动").tag(nil as Int?)
+            Text(automaticLabel).tag(nil as Int?)
             ForEach(outputs.sorted { $0.id < $1.id }) { output in
                 Text("第 \(output.id + 1) \(unit)\(output.isInProgress ? " · 进行中" : "")").tag(Optional(output.id))
             }
@@ -509,12 +509,11 @@ private struct ProgressDashboard: View {
     private var controllerPanel: some View {
         let snapshots = job?.agentOutputSnapshots ?? []
         let drafts = model.chunkOutputs(role: "大纲初读")
-        let planning = !drafts.isEmpty && (job?.guide == nil || job?.status == .awaitingGuide)
         let reviews = model.chunkOutputs(role: "审校")
-        let output = planning
-            ? drafts.first(where: { $0.id == plannerSelection })
-                ?? (model.controllerOutputInProgress ? nil : drafts.last(where: \.isInProgress))
-            : (model.controllerOutputInProgress && reviewSelection == nil ? nil : selectedOutput(reviews, selection: reviewSelection))
+        let liveDraft = job?.guide == nil && !model.controllerOutputInProgress ? drafts.last(where: \.isInProgress) : nil
+        let draft = drafts.first(where: { $0.id == plannerSelection }) ?? liveDraft
+        let review = model.controllerOutputInProgress && reviewSelection == nil ? nil : selectedOutput(reviews, selection: reviewSelection)
+        let output = draft ?? review
         let reasoning = output?.reasoning ?? model.controllerReasoning
         let content = output?.content ?? model.controllerOutput
         let isInProgress = output?.isInProgress ?? model.controllerOutputInProgress
@@ -524,17 +523,18 @@ private struct ProgressDashboard: View {
             HStack {
                 Label("主控 Agent", systemImage: "brain.head.profile").font(.headline).foregroundStyle(.purple)
                 Spacer()
-                if planning {
-                    outputPicker("大纲初读窗口", outputs: drafts, selection: $plannerSelection, unit: "个窗口")
-                } else if reviews.count > 1 {
-                    outputPicker("审校片段", outputs: reviews, selection: $reviewSelection)
+                if !drafts.isEmpty {
+                    outputPicker("大纲初读窗口", outputs: drafts, selection: $plannerSelection, unit: "个窗口", automaticLabel: "大纲初读")
+                }
+                if reviews.count > 1 || (!reviews.isEmpty && !drafts.isEmpty) {
+                    outputPicker("审校片段", outputs: reviews, selection: $reviewSelection, automaticLabel: "审校片段")
                 }
             }
             GeometryReader { geometry in
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 10) {
                         if content.isEmpty && reasoning.isEmpty && selectedSnapshot == nil && (output != nil || snapshots.isEmpty) {
-                            Text(output?.isInProgress == false ? (planning ? "此窗口没有模型初读输出" : "此片段没有模型审校输出") : "等待模型输出…")
+                            Text(output?.isInProgress == false ? (draft != nil ? "此窗口没有模型初读输出" : "此片段没有模型审校输出") : "等待模型输出…")
                                 .foregroundStyle(.secondary)
                         }
                         if !reasoning.isEmpty {
@@ -554,7 +554,7 @@ private struct ProgressDashboard: View {
                             }
                         }
                         if let selectedSnapshot { AgentSnapshotView(snapshot: selectedSnapshot) }
-                        ForEach(snapshots.filter { output == nil || (!planning && $0.role != "reviewer") }) { snapshot in
+                        ForEach(snapshots.filter { output == nil || (draft == nil && $0.role != "reviewer") }) { snapshot in
                             AgentSnapshotView(snapshot: snapshot)
                         }
                     }
@@ -571,6 +571,12 @@ private struct ProgressDashboard: View {
         .onChange(of: model.selectedJobID) { _, _ in
             plannerSelection = nil
             reviewSelection = nil
+        }
+        .onChange(of: plannerSelection) { _, selection in
+            if selection != nil { reviewSelection = nil }
+        }
+        .onChange(of: reviewSelection) { _, selection in
+            if selection != nil { plannerSelection = nil }
         }
     }
 
