@@ -1028,19 +1028,24 @@ final class PersistenceAndPipelineTests: XCTestCase {
                                                settings: settings, qualityFindings: [])
         XCTAssertLessThan(TranslationTextMetrics.estimatedTokens(plainPrompt.system + "\n" + plainPrompt.user) + 768,
                           settings.controllerContext)
-        let job = TranslationJob(name: "Imported alignment", series: false, sourceFiles: [source], chunks: [chunk], guide: guide)
-        try await store.save(job)
         let transport = MockLMStudioTransport()
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, transport: transport))
-        let finished = try await pipeline.run(jobID: job.id, settings: settings)
-        let result = try XCTUnwrap(finished.chunks.first)
-        XCTAssertEqual(result.attempts.count, 1)
-        XCTAssertEqual(result.status, .flagged)
-        XCTAssertTrue(result.needsHumanReview)
-        XCTAssertEqual(result.latestAttempt?.review?.modelReviewed, false)
-        XCTAssertTrue(result.latestAttempt?.review?.comment.contains("主控上下文不足") == true)
-        XCTAssertNil(result.reviewScore)
-        XCTAssertEqual(result.finalTranslation, translation)
+        let prior = TranslationAttempt(translation: "先前审校过的译文。", review: TranslationReview(verdict: "revise", score: 79))
+        for earlierAttempt in [nil, prior] {
+            var candidate = chunk
+            if let earlierAttempt { candidate.attempts.insert(earlierAttempt, at: 0) }
+            let job = TranslationJob(name: "Imported alignment", series: false, sourceFiles: [source], chunks: [candidate], guide: guide)
+            try await store.save(job)
+            let finished = try await pipeline.run(jobID: job.id, settings: settings)
+            let result = try XCTUnwrap(finished.chunks.first)
+            XCTAssertEqual(result.attempts.count, candidate.attempts.count)
+            XCTAssertEqual(result.status, .flagged)
+            XCTAssertTrue(result.needsHumanReview)
+            XCTAssertEqual(result.latestAttempt?.review?.modelReviewed, false)
+            XCTAssertTrue(result.latestAttempt?.review?.comment.contains("主控上下文不足") == true)
+            XCTAssertEqual(result.reviewScore, earlierAttempt?.review?.score)
+            XCTAssertEqual(result.finalTranslation, earlierAttempt?.translation ?? translation)
+        }
     }
 
     func testPassingRetryBecomesFinalEvenWhenRejectedDraftScoredHigher() async throws {

@@ -1006,15 +1006,18 @@ public struct TranslationPipeline: Sendable {
     private func applyReview(_ review: TranslationReview, to chunk: inout TranslationChunk, settings: AppSettings) {
         guard let attemptIndex = chunk.attempts.indices.last else { return }
         chunk.attempts[attemptIndex].review = review
+        let cycleStart = min(chunk.attempts.count, max(0, chunk.retryCycleStartIndex ?? 0))
         if chunk.attempts[attemptIndex].sentencePairs != nil && !review.modelReviewed
             && !review.automaticChecks.contains(where: \.hard) {
-            chunk.finalTranslation = chunk.attempts[attemptIndex].translation
-            chunk.reviewScore = nil
+            let bestReviewed = chunk.attempts.dropFirst(cycleStart)
+                .filter { $0.review?.modelReviewed == true }
+                .max { ($0.review?.score ?? -1) < ($1.review?.score ?? -1) }
+            chunk.finalTranslation = bestReviewed?.translation ?? chunk.attempts[attemptIndex].translation
+            chunk.reviewScore = bestReviewed?.review?.score
             chunk.status = .flagged
             chunk.needsHumanReview = true
             return
         }
-        let cycleStart = min(chunk.attempts.count, max(0, chunk.retryCycleStartIndex ?? 0))
         let passed = !review.automaticChecks.contains(where: \.hard) && review.verdict == "pass" && review.score >= settings.passScore
         if passed {
             chunk.finalTranslation = chunk.attempts[attemptIndex].translation
