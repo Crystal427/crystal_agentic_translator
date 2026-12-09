@@ -82,7 +82,7 @@ struct TranslatorRootView: View {
                     else { Image(systemName: "arrow.clockwise") }
                 }
                 .buttonStyle(.borderless)
-                .help("测试 LM Studio 连接")
+                .help("测试模型服务连接")
             }
             .padding(12)
             .background(.bar)
@@ -158,10 +158,12 @@ struct TranslatorRootView: View {
 
 private struct NewJobView: View {
     @Bindable var model: TranslatorAppModel
-    @State private var files: [URL] = []
+    @State private var chapterOrder = ChapterImportOrder()
+    @State private var dropTarget: UUID?
     @State private var sameStory = true
     @State private var jobName = ""
     @State private var importing = false
+    @State private var creating = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -174,55 +176,151 @@ private struct NewJobView: View {
                 Button("选择文本文件…") { importing = true }
                     .buttonStyle(.borderedProminent)
             }
-            .frame(maxWidth: .infinity, minHeight: 180)
+            .frame(maxWidth: .infinity, minHeight: chapterOrder.chapters.isEmpty ? 180 : 138)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 14))
             .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(.quaternary, style: StrokeStyle(lineWidth: 1, dash: [6])))
             .dropDestination(for: URL.self) { urls, _ in
-                files.append(contentsOf: urls.filter { $0.pathExtension.lowercased() == "txt" })
-                files = unique(files)
-                return true
+                addFiles(urls)
             }
-            if !files.isEmpty {
+            if !chapterOrder.chapters.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("待导入文件（\(files.count)）").font(.headline)
-                    ForEach(files, id: \.absoluteString) { url in
-                        HStack {
-                            Image(systemName: "doc.text")
-                            Text(url.lastPathComponent).lineLimit(1)
-                            Spacer()
-                            Button { files.removeAll { $0 == url } } label: { Image(systemName: "xmark.circle.fill") }
-                                .buttonStyle(.plain).foregroundStyle(.secondary)
+                    HStack {
+                        Text("待导入章节（\(chapterOrder.chapters.count)）").font(.headline)
+                        Spacer()
+                        if chapterOrder.chapters.count > 1 {
+                            Menu {
+                                ForEach(ChapterImportOrder.Sort.allCases, id: \.self) { sort in
+                                    Button { chapterOrder.apply(sort) } label: {
+                                        if chapterOrder.sort == sort { Label(sortTitle(sort), systemImage: "checkmark") }
+                                        else { Text(sortTitle(sort)) }
+                                    }
+                                }
+                            } label: {
+                                Label(chapterOrder.sort.map(sortTitle) ?? "手动顺序", systemImage: "arrow.up.arrow.down")
+                            }
+                            .fixedSize()
                         }
-                        .padding(9)
-                        .background(.background, in: RoundedRectangle(cornerRadius: 8))
                     }
+                    if chapterOrder.chapters.count > 1 {
+                        Text("从上到下翻译。拖动每行左侧的手柄，也可以用上下箭头微调。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    ScrollView {
+                        LazyVStack(spacing: 4) {
+                            ForEach(Array(chapterOrder.chapters.enumerated()), id: \.element.id) { index, chapter in
+                                chapterRow(chapter, index: index)
+                            }
+                        }
+                    }
+                    .frame(height: min(212, CGFloat(chapterOrder.chapters.count) * 36))
                 }
-                TextField("任务名称（可选）", text: $jobName)
-                    .textFieldStyle(.roundedBorder)
+                if sameStory {
+                    TextField("任务名称（可选）", text: $jobName)
+                        .textFieldStyle(.roundedBorder)
+                }
                 Toggle("这些文件属于同一部作品（共享大纲、术语和剧情记忆）", isOn: $sameStory)
+                if !sameStory && chapterOrder.chapters.count > 1 {
+                    Text("独立任务会按上方顺序加入队列，创建后可手动开始运行。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             HStack {
                 Text("新任务的片段上限：\(model.settings.maxChunkCharacters) 字符").foregroundStyle(.secondary)
                 Spacer()
                 Button("创建并查看进度") {
-                    Task { await model.importFiles(files, sameStory: sameStory, name: jobName); files = []; jobName = "" }
+                    let urls = chapterOrder.chapters.map(\.url)
+                    creating = true
+                    Task {
+                        defer { creating = false }
+                        if await model.importFiles(urls, sameStory: sameStory, name: jobName) {
+                            chapterOrder = ChapterImportOrder()
+                            jobName = ""
+                        }
+                    }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(files.isEmpty)
+                .disabled(chapterOrder.chapters.isEmpty)
             }
-            Spacer()
+            Spacer(minLength: 0)
         }
         .padding(28)
+        .disabled(creating)
         .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result {
-                files = unique(files + urls.filter { $0.pathExtension.lowercased() == "txt" })
-            }
+            if case .success(let urls) = result { _ = addFiles(urls) }
         }
     }
 
-    private func unique(_ values: [URL]) -> [URL] {
-        var seen = Set<String>()
-        return values.filter { seen.insert($0.standardizedFileURL.path).inserted }
+    private func chapterRow(_ chapter: ChapterImportOrder.Chapter, index: Int) -> some View {
+        HStack(spacing: 9) {
+            if chapterOrder.chapters.count > 1 {
+                Image(systemName: "line.3.horizontal")
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4)
+                    .contentShape(Rectangle())
+                    .draggable(ChapterDrag(id: chapter.id))
+                    .accessibilityLabel("拖动调整章节顺序")
+            }
+            Text("\(index + 1)").monospacedDigit().foregroundStyle(.secondary)
+                .frame(minWidth: 24, alignment: .trailing)
+            Image(systemName: "doc.text").foregroundStyle(.secondary)
+            Text(chapter.url.lastPathComponent).lineLimit(1).truncationMode(.middle)
+                .help(chapter.url.path)
+            Spacer()
+            if chapterOrder.chapters.count > 1 {
+                rowButton("上移章节", symbol: "arrow.up") {
+                    chapterOrder.move(chapter.id, to: chapterOrder.chapters[index - 1].id)
+                }.disabled(index == 0)
+                rowButton("下移章节", symbol: "arrow.down") {
+                    chapterOrder.move(chapter.id, to: chapterOrder.chapters[index + 1].id)
+                }.disabled(index == chapterOrder.chapters.count - 1)
+            }
+            rowButton("移除此章节", symbol: "xmark.circle.fill") { chapterOrder.remove(chapter.id) }
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 32)
+        .background(dropTarget == chapter.id ? Color.accentColor.opacity(0.18) : Color(nsColor: .controlBackgroundColor),
+                    in: RoundedRectangle(cornerRadius: 6))
+        .dropDestination(for: ChapterDrag.self) { items, _ in
+            dropTarget = nil
+            guard let item = items.first else { return false }
+            return chapterOrder.move(item.id, to: chapter.id)
+        } isTargeted: { targeted in
+            if targeted { dropTarget = chapter.id }
+            else if dropTarget == chapter.id { dropTarget = nil }
+        }
+    }
+
+    private func rowButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Label(title, systemImage: symbol).labelStyle(.iconOnly) }
+            .buttonStyle(.borderless).foregroundStyle(.secondary).help(title)
+    }
+
+    private func sortTitle(_ sort: ChapterImportOrder.Sort) -> String {
+        switch sort {
+        case .nameAscending: "文件名（升序）"
+        case .nameDescending: "文件名（降序）"
+        case .oldestFirst: "修改时间（早到晚）"
+        case .newestFirst: "修改时间（晚到早）"
+        case .arrival: "导入顺序"
+        }
+    }
+
+    private func addFiles(_ urls: [URL]) -> Bool {
+        let count = chapterOrder.chapters.count
+        chapterOrder.append(urls) { url in
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            return try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        }
+        return chapterOrder.chapters.count > count
+    }
+}
+
+private struct ChapterDrag: Codable, Transferable {
+    var id: UUID
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "com.crystal.agentic-translator.chapter-drag"))
     }
 }
 
@@ -1164,27 +1262,67 @@ private func diaryLevelColor(_ level: WorkspaceDiaryLevel) -> Color {
 struct SettingsView: View {
     @Bindable var model: TranslatorAppModel
     @State private var credentialDraft = ""
+    @State private var copyName = ""
+    @State private var namingCopy = false
+    @State private var confirmingDelete = false
+    @State private var pendingProfile: UUID?
+    @State private var importingProfile = false
+    @State private var exportingProfile = false
+    @State private var confirmingImport = false
+    @State private var promptEdit: PromptEditSession?
 
     var body: some View {
         Form {
+            Section("设置方案") {
+                Picker("当前配置", selection: Binding(get: { model.settingsProfiles?.activeID }, set: { value in
+                    guard let value, value != model.settingsProfiles?.activeID else { return }
+                    if model.hasUnsavedSettings { pendingProfile = value }
+                    else { Task { await model.selectProfile(value) } }
+                })) {
+                    ForEach(model.settingsProfiles?.profiles ?? []) { profile in
+                        Text(profile.name).tag(Optional(profile.id))
+                    }
+                }
+                TextField("配置名称", text: $model.profileName)
+                HStack {
+                    Button("另存为…") {
+                        copyName = model.profileName.isEmpty ? "新配置" : model.profileName + " 副本"
+                        namingCopy = true
+                    }
+                    Button("导入 JSON…") {
+                        if model.hasUnsavedSettings { confirmingImport = true }
+                        else { importingProfile = true }
+                    }
+                    Button("导出 JSON…") { exportingProfile = true }
+                    Spacer()
+                    Button("删除配置…", role: .destructive) { confirmingDelete = true }
+                        .disabled((model.settingsProfiles?.profiles.count ?? 0) < 2)
+                }
+                Text("配置保存在本机。JSON 包含当前表单设置，API 密钥按配置保存在 Keychain。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
             Section("模型服务") {
                 Picker("服务提供方", selection: Binding(get: { model.settings.provider }, set: { model.selectProvider($0) })) {
-                    Text("LM Studio").tag(ModelProvider.lmStudio)
-                    Text("GLM Coding Plan").tag(ModelProvider.glmCodingPlan)
+                    ForEach(ModelProvider.allCases, id: \.self) { Text($0.displayName).tag($0) }
                 }
                 TextField("服务地址", text: $model.settings.baseURL)
-                if model.settings.provider == .lmStudio {
-                    Picker("主控模型", selection: $model.settings.controllerModel) {
-                        if model.availableModels.isEmpty { Text(model.settings.controllerModel).tag(model.settings.controllerModel) }
-                        ForEach(model.availableModels.filter { $0.type == "llm" }) { item in Text("\(item.displayName)\(item.loadedInstances.isEmpty ? "" : " · 已加载")").tag(item.key) }
-                    }
-                    Picker("翻译模型", selection: $model.settings.translatorModel) {
-                        if model.availableModels.isEmpty { Text(model.settings.translatorModel).tag(model.settings.translatorModel) }
-                        ForEach(model.availableModels.filter { $0.type == "llm" }) { item in Text("\(item.displayName)\(item.loadedInstances.isEmpty ? "" : " · 已加载")").tag(item.key) }
-                    }
+                if model.settings.provider == .glmCodingPlan {
+                    LabeledContent("共用模型", value: model.settings.effectiveControllerModel)
                 } else {
-                    LabeledContent("模型", value: "glm-5.3-flash")
-                    SecureField("GLM Coding Plan API Key", text: $credentialDraft)
+                    Picker("模型模式", selection: $model.settings.modelMode) {
+                        Text("单模型").tag(ModelMode.single)
+                        Text("双模型").tag(ModelMode.dual)
+                    }
+                    modelField(model.settings.modelMode == .single ? "共用模型" : "主控模型", selection: $model.settings.controllerModel)
+                    if model.settings.modelMode == .dual {
+                        modelField("翻译模型", selection: $model.settings.translatorModel)
+                    } else {
+                        Text("规划、预读、翻译和审校使用同一个模型。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if model.settings.provider != .lmStudio {
+                    SecureField(model.settings.provider == .vllm ? "vLLM API Key（可选）" : "GLM Coding Plan API Key", text: $credentialDraft)
                     HStack {
                         Label(
                             model.providerCredentialStatus,
@@ -1201,7 +1339,9 @@ struct SettingsView: View {
                             Button("移除") { Task { await model.clearProviderCredential() } }
                         }
                     }
-                    Text("凭据仅保存在 macOS Keychain，不写入设置文件或运行日记。")
+                    Text(model.settings.provider == .vllm
+                         ? "填写 vLLM 服务地址，例如 http://127.0.0.1:8000/v1；远程服务使用 HTTPS。"
+                         : "凭据仅保存在 macOS Keychain，不写入设置文件或运行日记。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 HStack {
@@ -1213,14 +1353,16 @@ struct SettingsView: View {
             }
             Section("模型参数") {
                 if model.settings.provider == .lmStudio {
-                    Picker("模型调度", selection: $model.settings.modelStrategy) { Text("交换模型（节省内存）").tag(ModelStrategy.swap); Text("两个模型常驻").tag(ModelStrategy.keep) }
+                    if model.settings.modelMode == .dual {
+                        Picker("模型调度", selection: $model.settings.modelStrategy) { Text("交换模型（节省内存）").tag(ModelStrategy.swap); Text("两个模型常驻").tag(ModelStrategy.keep) }
+                    }
                     Picker("主控思考强度", selection: $model.settings.controllerReasoning) { ForEach(["low", "medium", "high"], id: \.self) { Text($0).tag($0) } }
                 }
-                let maxContext = model.settings.provider == .glmCodingPlan ? 1_000_000 : 65_536
-                LabeledContent("主控上下文") { Stepper("\(model.settings.controllerContext.formatted())", value: $model.settings.controllerContext, in: 32_768...maxContext, step: 8_192) }
-                LabeledContent("翻译上下文") { Stepper("\(model.settings.translatorContext.formatted())", value: $model.settings.translatorContext, in: 32_768...maxContext, step: 8_192) }
+                let sharedContext = model.settings.modelMode == .single
+                contextField(sharedContext ? "共用上下文" : "主控上下文", value: $model.settings.controllerContext)
+                if !sharedContext { contextField("翻译上下文", value: $model.settings.translatorContext) }
                 LabeledContent("主控温度") { Slider(value: $model.settings.controllerTemperature, in: 0...1, step: 0.1).frame(maxWidth: 260); Text(model.settings.controllerTemperature.formatted(.number.precision(.fractionLength(1)))) }
-                LabeledContent("翻译温度") { Slider(value: $model.settings.translatorTemperature, in: 0...(model.settings.provider == .glmCodingPlan ? 1 : 0.5), step: 0.1).frame(maxWidth: 260); Text(model.settings.translatorTemperature.formatted(.number.precision(.fractionLength(1)))) }
+                LabeledContent("翻译温度") { Slider(value: $model.settings.translatorTemperature, in: 0...(model.settings.provider == .lmStudio ? 0.5 : 1), step: 0.1).frame(maxWidth: 260); Text(model.settings.translatorTemperature.formatted(.number.precision(.fractionLength(1)))) }
             }
             Section("翻译流程") {
                 LabeledContent("新任务片段上限") { Stepper("\(model.settings.maxChunkCharacters.formatted()) 字", value: $model.settings.maxChunkCharacters, in: 2_000...16_384, step: 512) }
@@ -1236,14 +1378,186 @@ struct SettingsView: View {
                 TextField("体裁", text: $model.settings.genre)
                 TextField("额外翻译要求", text: $model.settings.extraInstructions, axis: .vertical).lineLimit(2...5)
             }
+            Section("提示词") {
+                HStack {
+                    let count = SystemPromptRole.allCases.filter { model.settings.systemPrompt(for: $0) != $0.defaultText }.count
+                    Text(count == 0 ? "各阶段均使用默认系统提示词" : "已自定义 \(count) 个阶段")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("编辑 System Prompt…") {
+                        if let id = model.settingsProfiles?.activeID {
+                            promptEdit = PromptEditSession(id: id, settings: model.settings)
+                        }
+                    }
+                }
+            }
             HStack {
-                Text("设置保存在本机 Application Support 目录。任务参数只对新任务部分生效。").font(.caption).foregroundStyle(.secondary)
+                Text(model.hasUnsavedSettings ? "有未保存的更改" : "切换配置后，下次启动的翻译任务会使用该配置。")
+                    .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("保存设置") { Task { await model.saveSettings() } }.buttonStyle(.borderedProminent)
             }
         }
         .formStyle(.grouped)
         .padding(.horizontal, 22)
+        .disabled(model.settingsProfiles == nil || model.isUpdatingProfiles)
+        .onChange(of: model.settingsProfiles?.activeID) { credentialDraft = "" }
+        .onChange(of: model.settings.provider) { credentialDraft = "" }
+        .sheet(item: $promptEdit) { edit in
+            SystemPromptEditor(settings: edit.settings) { prompts in
+                if model.settingsProfiles?.activeID == edit.id {
+                    model.settings.systemPrompts = prompts
+                }
+            }
+        }
+        .alert("另存为设置方案", isPresented: $namingCopy) {
+            TextField("新配置名称", text: $copyName)
+            Button("取消", role: .cancel) {}
+            Button("保存") {
+                let file = SettingsProfileFile(name: copyName, settings: model.draftProfileFile.settings)
+                Task { await model.addProfile(file) }
+            }
+        } message: {
+            Text("复制当前表单的设置。新配置需要单独填写 API 密钥。")
+        }
+        .alert("删除当前配置？", isPresented: $confirmingDelete) {
+            Button("取消", role: .cancel) {}
+            Button("删除", role: .destructive) { Task { await model.deleteActiveProfile() } }
+        } message: {
+            Text("会移除此配置及其 Keychain 凭据。已有翻译任务和译文会保留。")
+        }
+        .alert("当前配置有未保存的更改", isPresented: Binding(get: { pendingProfile != nil }, set: { if !$0 { pendingProfile = nil } }), presenting: pendingProfile) { id in
+            Button("继续编辑", role: .cancel) {}
+            Button("放弃更改并切换", role: .destructive) { Task { await model.selectProfile(id) } }
+        }
+        .alert("当前配置有未保存的更改", isPresented: $confirmingImport) {
+            Button("继续编辑", role: .cancel) {}
+            Button("选择 JSON 文件…") { importingProfile = true }
+        } message: {
+            Text("导入成功后会切换到新配置，当前未保存的更改会丢失。")
+        }
+        .fileImporter(isPresented: $importingProfile, allowedContentTypes: [.json]) { result in
+            do {
+                let url = try result.get()
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                let file = try JSONDecoder().decode(SettingsProfileFile.self, from: Data(contentsOf: url))
+                Task { await model.addProfile(file) }
+            } catch { reportFileError(error) }
+        }
+        .fileExporter(isPresented: $exportingProfile, document: ProfileExportDocument(profile: model.draftProfileFile),
+                      contentType: .json, defaultFilename: "CrystalTranslator-settings") { result in
+            if case .failure(let error) = result { reportFileError(error) }
+        }
+    }
+
+    @ViewBuilder private func modelField(_ title: String, selection: Binding<String>) -> some View {
+        let items = model.availableModels.filter { $0.type == "llm" }
+        if model.settings.provider == .vllm {
+            HStack {
+                TextField(title + " ID", text: selection)
+                if !items.isEmpty {
+                    Menu("选择模型") {
+                        ForEach(items) { item in Button(item.key) { selection.wrappedValue = item.key } }
+                    }
+                    .fixedSize()
+                }
+            }
+        } else {
+            Picker(title, selection: selection) {
+                if !items.contains(where: { $0.key == selection.wrappedValue }) {
+                    Text(selection.wrappedValue).tag(selection.wrappedValue)
+                }
+                ForEach(items) { item in Text("\(item.displayName)\(item.loadedInstances.isEmpty ? "" : " · 已加载")").tag(item.key) }
+            }
+        }
+    }
+
+    @ViewBuilder private func contextField(_ title: String, value: Binding<Int>) -> some View {
+        if model.settings.provider == .vllm {
+            TextField(title + "（tokens）", value: value, format: .number.grouping(.never))
+        } else {
+            let maxContext = model.settings.provider == .glmCodingPlan ? 1_000_000 : 65_536
+            LabeledContent(title) { Stepper(value.wrappedValue.formatted(), value: value, in: 32_768...maxContext, step: 8_192) }
+        }
+    }
+
+    private func reportFileError(_ error: Error) {
+        model.errorMessage = WorkspaceDiaryStore.redact(error.localizedDescription)
+    }
+}
+
+private struct PromptEditSession: Identifiable {
+    let id: UUID
+    let settings: AppSettings
+}
+
+private struct SystemPromptEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var role: SystemPromptRole = .planner
+    @State private var drafts: [SystemPromptRole: String]
+    private let apply: ([String: String]) -> Void
+
+    init(settings: AppSettings, apply: @escaping ([String: String]) -> Void) {
+        _drafts = State(initialValue: Dictionary(uniqueKeysWithValues: SystemPromptRole.allCases.map { ($0, settings.systemPrompt(for: $0)) }))
+        self.apply = apply
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("系统提示词").font(.headline)
+            Picker("翻译阶段", selection: $role) {
+                Text("规划").tag(SystemPromptRole.planner)
+                Text("预读").tag(SystemPromptRole.scout)
+                Text("翻译").tag(SystemPromptRole.translator)
+                Text("审校").tag(SystemPromptRole.reviewer)
+                Text("记忆压缩").tag(SystemPromptRole.memoryCompression)
+            }
+            .pickerStyle(.segmented)
+            Text("编辑各阶段的角色指令。应用仍会附加原文、上下文和所需输出格式。留空会使用默认提示词。")
+                .font(.callout).foregroundStyle(.secondary)
+            TextEditor(text: Binding(get: { drafts[role] ?? role.defaultText }, set: { drafts[role] = $0 }))
+                .font(.body)
+                .padding(6)
+                .border(.quaternary)
+                .accessibilityLabel("系统提示词正文")
+            HStack {
+                Button("恢复此阶段默认") { drafts[role] = role.defaultText }
+                Spacer()
+                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("应用") {
+                    var settings = AppSettings()
+                    for role in SystemPromptRole.allCases {
+                        settings.setSystemPrompt(drafts[role] ?? role.defaultText, for: role)
+                    }
+                    apply(settings.systemPrompts)
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+            Text("点击「保存设置」将更改保存到当前配置。")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(20)
+        .frame(width: 620, height: 420)
+    }
+}
+
+private struct ProfileExportDocument: FileDocument {
+    static let readableContentTypes: [UTType] = [.json]
+    var profile: SettingsProfileFile
+
+    init(profile: SettingsProfileFile) { self.profile = profile }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else { throw CocoaError(.fileReadCorruptFile) }
+        profile = try JSONDecoder().decode(SettingsProfileFile.self, from: data)
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return FileWrapper(regularFileWithContents: try encoder.encode(profile))
     }
 }
 

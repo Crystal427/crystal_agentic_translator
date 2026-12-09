@@ -485,6 +485,77 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertNotNil(chatBodies.first { $0["response_format"] != nil })
     }
 
+    func testVLLMSingleModelTranslatesChaptersInPreparedOrder() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport()
+        let client = LMStudioClient(baseURL: "https://example.test/llm/v1/", apiToken: "test-vllm-key", provider: .vllm, transport: transport)
+        let models = try await client.testConnection()
+        XCTAssertEqual(models.map(\.key), ["served/model"])
+        let pipeline = TranslationPipeline(store: store, client: client)
+        var settings = AppSettings(provider: .vllm, controllerModel: "served/model", translatorModel: "unused",
+                                   modelMode: .single, translatorContext: 512)
+        for role in SystemPromptRole.allCases { settings.setSystemPrompt("CUSTOM \(role.rawValue)", for: role) }
+        var order = ChapterImportOrder()
+        order.append([URL(fileURLWithPath: "/chapters/02.txt"), URL(fileURLWithPath: "/chapters/01.txt")]) { _ in nil }
+        let first = order.chapters[0].id
+        let second = order.chapters[1].id
+        XCTAssertTrue(order.move(second, to: first))
+        let sources = order.chapters.map { SourceDocument(name: $0.url.lastPathComponent, text: "Chapter \($0.url.lastPathComponent).") }
+        let job = try await pipeline.createJob(name: "Ordered", sources: sources, series: true, settings: settings)
+        let finished = try await pipeline.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(finished.status, .completed)
+        XCTAssertEqual(finished.sourceFiles.map(\.name), ["02.txt", "01.txt"])
+        XCTAssertEqual(finished.chunks.map(\.fileIndex), [0, 1])
+        XCTAssertEqual(finished.plannerCheckpoint?.completedWindows.map(\.fileIndex), [0, 1])
+
+        let requests = transport.recordedRequests
+        XCTAssertEqual(requests.first?.url?.path, "/llm/v1/models")
+        XCTAssertEqual(requests.first?.httpMethod, "GET")
+        XCTAssertTrue(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer test-vllm-key" })
+        let chats = requests.dropFirst()
+        XCTAssertEqual(chats.count, 8)
+        XCTAssertTrue(chats.allSatisfy { $0.httpMethod == "POST" && $0.url?.path == "/llm/v1/chat/completions" })
+        let bodies = try chats.map { request -> [String: Any] in
+            let data = try XCTUnwrap(request.httpBody)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        XCTAssertTrue(bodies.allSatisfy { ($0["model"] as? String) == "served/model" && $0["reasoning_effort"] == nil && $0["thinking"] == nil })
+        let prompts = bodies.compactMap { $0["messages"] as? [[String: String]] }
+        for (tag, role): (String, SystemPromptRole) in [("通读原文", .planner), ("预读第", .scout), ("【源文】", .translator), ("审校第", .reviewer)] {
+            let matched = prompts.filter { $0.last?["content"]?.contains(tag) == true }
+            XCTAssertEqual(matched.count, 2)
+            XCTAssertTrue(matched.allSatisfy { $0.first?["content"]?.hasPrefix("CUSTOM \(role.rawValue)") == true })
+        }
+        XCTAssertTrue(prompts.first { $0.last?["content"]?.contains("【源文】") == true }?.first?["content"]?.contains("【前情】") == true)
+        XCTAssertEqual(PromptBuilder.memoryCompression("记忆", limit: 50, settings: settings).system, "CUSTOM memoryCompression")
+        XCTAssertEqual(bodies.compactMap { ($0["response_format"] as? [String: Any])?["type"] as? String }, Array(repeating: "json_schema", count: 6))
+        let translationPrompts = bodies.filter { $0["response_format"] == nil }
+            .compactMap { ($0["messages"] as? [[String: String]])?.last?["content"] }
+        XCTAssertEqual(translationPrompts.count, 2)
+        XCTAssertTrue(translationPrompts.first?.contains("Chapter 02.txt.") == true)
+        XCTAssertTrue(translationPrompts.last?.contains("Chapter 01.txt.") == true)
+        let directory = root.appendingPathComponent("jobs/\(job.id.uuidString)/output")
+        let outputNames = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+        XCTAssertEqual(outputNames, ["01-02.zh.txt", "02-01.zh.txt"])
+    }
+
+    func testLMStudioSingleModelKeepsOneLoadedInstanceForBothRoles() async throws {
+        let transport = MockLMStudioTransport(initiallyLoaded: ["translator": ("keep-me", 8_192)])
+        let client = LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport)
+        let settings = AppSettings(controllerModel: "controller", translatorModel: "translator",
+                                   modelMode: .single, controllerContext: 8_192, translatorContext: 32_768)
+        try await ModelScheduler.prepare(role: "controller", settings: settings, client: client)
+        try await ModelScheduler.prepare(role: "translator", settings: settings, client: client)
+        let management = transport.recordedRequests.filter { $0.httpMethod == "POST" }
+        XCTAssertEqual(management.map { $0.url?.path }, ["/api/v1/models/load"])
+        let data = try XCTUnwrap(management.first?.httpBody)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(body["model"] as? String, "controller")
+        XCTAssertEqual(body["context_length"] as? Int, 8_192)
+    }
+
     func testPlannerRetriesMalformedStructuredResponse() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1084,9 +1155,65 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         let decoded = try JSONDecoder().decode(AppSettings.self, from: legacy)
         XCTAssertEqual(decoded.apiToken, "legacy-only-token")
         XCTAssertEqual(decoded.controllerModel, "old-controller")
+        XCTAssertEqual(decoded.modelMode, .dual)
         let encoded = try JSONEncoder().encode(decoded)
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         XCTAssertNil(object["apiToken"])
+    }
+
+    func testNamedSettingsRoundTripAndImportedTokenIsDiscarded() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let legacy = AppSettings(controllerModel: "previous-planner", targetLanguage: "English")
+        try await store.saveSettings(legacy)
+        let original = try await store.loadSettings()
+        var saved = SettingsProfiles(original: original)
+        let imported = Data(#"{"name":"远程","settings":{"provider":"vllm","modelMode":"single","controllerModel":"a/model","baseURL":"https://vllm.example.test/v1","apiToken":"must-not-travel","systemPrompts":{"translator":"Translate with care."}}}"#.utf8)
+        let profileFile = try JSONDecoder().decode(SettingsProfileFile.self, from: imported)
+        XCTAssertEqual(profileFile.settings.apiToken, "")
+        XCTAssertFalse(String(decoding: try JSONEncoder().encode(profileFile), as: UTF8.self).contains("apiToken"))
+        let added = try saved.add(profileFile)
+        try await store.saveSettingsProfiles(saved)
+
+        let loaded = try await JobStore(rootURL: root).loadSettingsProfiles()
+        var reopened = try XCTUnwrap(loaded)
+        XCTAssertEqual(reopened.active.id, added.id)
+        XCTAssertEqual(reopened.active.credentialScope, added.id)
+        XCTAssertEqual(reopened.active.file.settings.modelMode, .single)
+        XCTAssertEqual(reopened.active.file.settings.systemPrompt(for: .translator), "Translate with care.")
+        var customized = reopened.active.file.settings
+        customized.setSystemPrompt("   ", for: .translator)
+        XCTAssertEqual(customized.systemPrompt(for: .translator), SystemPromptRole.translator.defaultText)
+        reopened.select(SettingsProfile.originalID)
+        XCTAssertNil(reopened.active.credentialScope)
+        XCTAssertEqual(reopened.active.file.settings, legacy)
+        reopened.select(added.id)
+        _ = try reopened.removeActive()
+        XCTAssertEqual(reopened.active.id, SettingsProfile.originalID)
+    }
+
+    func testChapterSortUsesNaturalNamesAndStableDatesAndPreservesManualOrder() {
+        func url(_ name: String) -> URL { URL(fileURLWithPath: "/untitled/\(name)") }
+        let newest = Date(timeIntervalSince1970: 100)
+        let oldest = Date(timeIntervalSince1970: 10)
+        var order = ChapterImportOrder()
+        order.append([url("10.txt"), url("2.txt"), url("1.txt"), url("2.txt"), url("cover.jpg")]) {
+            ["10.txt": oldest, "2.txt": newest][$0.lastPathComponent]
+        }
+        XCTAssertEqual(order.chapters.map { $0.url.lastPathComponent }, ["1.txt", "2.txt", "10.txt"])
+        order.apply(.nameDescending)
+        XCTAssertEqual(order.chapters.map { $0.url.lastPathComponent }, ["10.txt", "2.txt", "1.txt"])
+        order.apply(.newestFirst)
+        XCTAssertEqual(order.chapters.map { $0.url.lastPathComponent }, ["2.txt", "10.txt", "1.txt"])
+        order.apply(.oldestFirst)
+        XCTAssertEqual(order.chapters.map { $0.url.lastPathComponent }, ["10.txt", "2.txt", "1.txt"])
+        order.apply(.arrival)
+        XCTAssertEqual(order.chapters.map { $0.url.lastPathComponent }, ["10.txt", "2.txt", "1.txt"])
+        XCTAssertTrue(order.move(order.chapters[0].id, to: order.chapters[2].id))
+        order.append([url("3.txt")]) { _ in oldest }
+        XCTAssertNil(order.sort)
+        XCTAssertEqual(order.chapters.map { $0.url.lastPathComponent }, ["2.txt", "1.txt", "10.txt", "3.txt"])
     }
 
     func testSectionInsightUsesDocumentedJSONFieldNames() throws {
@@ -1171,6 +1298,22 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         XCTAssertTrue(try keychain.migrateLegacyCredential(in: &staleLegacy))
         XCTAssertTrue(staleLegacy.apiToken.isEmpty)
         XCTAssertEqual(try keychain.credential(for: .lmStudio), "existing-keychain-token")
+    }
+
+    func testProfileCredentialsAreIsolatedEvenForTheSameProvider() throws {
+        let keychain = KeychainCredentialStore(service: "com.crystalagentictranslator.tests.\(UUID().uuidString)")
+        let first = UUID()
+        let second = UUID()
+        defer {
+            try? keychain.delete(for: .vllm, profileID: first)
+            try? keychain.delete(for: .vllm, profileID: second)
+        }
+        try keychain.save("first-test-key", for: .vllm, profileID: first)
+        XCTAssertNil(try keychain.credential(for: .vllm, profileID: second))
+        XCTAssertNil(try keychain.credential(for: .vllm))
+        try keychain.save("second-test-key", for: .vllm, profileID: second)
+        try keychain.delete(for: .vllm, profileID: first)
+        XCTAssertEqual(try keychain.credential(for: .vllm, profileID: second), "second-test-key")
     }
 
     func testWorkspaceDiaryPersistsRotatesAndRedactsCredentials() async throws {
@@ -1469,6 +1612,9 @@ private final class MockLMStudioTransport: LMStudioTransport, @unchecked Sendabl
             let id = body["instance_id"] as? String ?? ""
             loaded = loaded.filter { $0.value.id != id }
             return HTTPPayload(data: try JSONSerialization.data(withJSONObject: ["instance_id": id]), statusCode: 200)
+        }
+        if path.hasSuffix("/v1/models") {
+            return HTTPPayload(data: Data(#"{"data":[{"id":"served/model","object":"model"}]}"#.utf8), statusCode: 200)
         }
         return HTTPPayload(data: Data(), statusCode: 404)
     }

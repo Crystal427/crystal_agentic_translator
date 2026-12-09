@@ -27,6 +27,16 @@ public actor JobStore {
         try write(encoder.encode(settings), to: rootURL.appendingPathComponent("settings.json"))
     }
 
+    public func loadSettingsProfiles() throws -> SettingsProfiles? {
+        let url = rootURL.appendingPathComponent("settings-profiles.json")
+        guard fileManager.fileExists(atPath: url.path) else { return nil }
+        return try decoder.decode(SettingsProfiles.self, from: Data(contentsOf: url))
+    }
+
+    public func saveSettingsProfiles(_ profiles: SettingsProfiles) throws {
+        try write(encoder.encode(profiles), to: rootURL.appendingPathComponent("settings-profiles.json"))
+    }
+
     public func loadJobs() throws -> [TranslationJob] {
         let jobsURL = rootURL.appendingPathComponent("jobs", isDirectory: true)
         guard fileManager.fileExists(atPath: jobsURL.path) else { return [] }

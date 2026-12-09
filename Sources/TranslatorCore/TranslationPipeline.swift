@@ -200,11 +200,14 @@ public struct TranslationPipeline: Sendable {
     private func generateGuide(for job: inout TranslationJob, settings: AppSettings, onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws {
         let allText = job.sourceFiles.map(\.text).joined(separator: "\n\n")
         let sourceDigest = digest(job.sourceFiles.map { "\($0.name)\u{0}\($0.text)" }.joined(separator: "\u{0}"))
-        let configurationDigest = digest([
-            settings.provider.rawValue, settings.controllerModel, String(settings.controllerContext),
+        var plannerConfiguration = [
+            settings.provider.rawValue, settings.effectiveControllerModel, String(settings.controllerContext),
             settings.controllerReasoning, String(settings.controllerTemperature), settings.targetLanguage,
             settings.genre, settings.extraInstructions
-        ].joined(separator: "\u{0}"))
+        ]
+        let plannerSystem = settings.systemPrompt(for: .planner)
+        if plannerSystem != SystemPromptRole.planner.defaultText { plannerConfiguration.append(plannerSystem) }
+        let configurationDigest = digest(plannerConfiguration.joined(separator: "\u{0}"))
         var checkpoint = job.plannerCheckpoint
         if checkpoint?.sourceDigest != sourceDigest || checkpoint?.configurationDigest != configurationDigest {
             checkpoint = nil
@@ -244,7 +247,7 @@ public struct TranslationPipeline: Sendable {
                 let parsed = try await requestJSON(
                     TranslationGuide.self,
                     prompt: prompt,
-                    model: settings.controllerModel,
+                    model: settings.effectiveControllerModel,
                     temperature: settings.controllerTemperature,
                     maxTokens: window.outputReservation,
                     contextLength: settings.controllerContext,
@@ -357,7 +360,7 @@ public struct TranslationPipeline: Sendable {
             let parsed = try await requestJSON(
                 ScoutResult.self,
                 prompt: prompt,
-                model: settings.controllerModel,
+                model: settings.effectiveControllerModel,
                 temperature: settings.controllerTemperature,
                 maxTokens: 3_000 + settings.memoryMaxCharacters * 2,
                 contextLength: settings.controllerContext,
@@ -421,11 +424,11 @@ public struct TranslationPipeline: Sendable {
                             revisionInstructions: revisions
                         )
                         let response = try await client.chat(
-                            model: settings.translatorModel,
+                            model: settings.effectiveTranslatorModel,
                             prompt: prompt,
                             temperature: temperature,
                             maxTokens: TranslationOutputBudget.maxTokens(source: chunk.source, provider: settings.provider),
-                            contextLength: settings.translatorContext,
+                            contextLength: settings.effectiveTranslatorContext,
                             reasoningEffort: "none",
                             onDelta: streamHandler(jobID: job.id, role: "翻译模型", onEvent: onEvent)
                         )
@@ -472,7 +475,7 @@ public struct TranslationPipeline: Sendable {
                         let parsed = try await requestJSON(
                             ReviewerResponse.self,
                             prompt: prompt,
-                            model: settings.controllerModel,
+                            model: settings.effectiveControllerModel,
                             temperature: settings.controllerTemperature,
                             maxTokens: 5_000,
                             contextLength: settings.controllerContext,
@@ -537,11 +540,11 @@ public struct TranslationPipeline: Sendable {
     private func boundedMemory(_ memory: String, oldMemory: String, settings: AppSettings, jobID: UUID, onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws -> (text: String, promptTokens: Int, completionTokens: Int) {
         guard memory.count > settings.memoryMaxCharacters else { return (memory, 0, 0) }
         onEvent(.activity(jobID: jobID, role: "主控", action: "压缩剧情记忆"))
-        let prompt = PromptBuilder.memoryCompression(memory, limit: settings.memoryMaxCharacters)
+        let prompt = PromptBuilder.memoryCompression(memory, limit: settings.memoryMaxCharacters, settings: settings)
         let response: ChatResult
         do {
             response = try await client.chat(
-                model: settings.controllerModel,
+                model: settings.effectiveControllerModel,
                 prompt: prompt,
                 temperature: settings.controllerTemperature,
                 maxTokens: settings.memoryMaxCharacters * 2,
@@ -588,11 +591,11 @@ public struct TranslationPipeline: Sendable {
             part.nextHead = index + 1 == parts.count ? chunk.nextHead : String(parts[index + 1].source.prefix(settings.contextCharacters))
             let prompt = PromptBuilder.translator(chunk: part, previousTranslation: previousTranslation, guide: guide, settings: settings, revisionInstructions: revisionInstructions)
             let response = try await client.chat(
-                model: settings.translatorModel,
+                model: settings.effectiveTranslatorModel,
                 prompt: prompt,
                 temperature: 0.3,
                 maxTokens: TranslationOutputBudget.maxTokens(source: part.source, provider: settings.provider),
-                contextLength: settings.translatorContext,
+                contextLength: settings.effectiveTranslatorContext,
                 reasoningEffort: "none",
                 onDelta: streamHandler(jobID: jobID, role: "翻译模型", onEvent: onEvent)
             )

@@ -1,12 +1,12 @@
 # Crystal Agentic Translator for macOS
 
-Native SwiftUI desktop application for translating long-form `.txt` fiction with a separate controller and translation model served by LM Studio or GLM Coding Plan. The app contains the project workflow in-process; it does not host a web UI or a FastAPI server.
+Native SwiftUI desktop application for translating long-form `.txt` fiction with one shared model or separate controller and translation models. Supports LM Studio, vLLM, and GLM Coding Plan.
 
 ## Requirements
 
 - macOS 14 or later
 - Swift 6 toolchain (Xcode 16 or later)
-- Either LM Studio with its local server enabled and the selected models installed, or access to GLM Coding Plan
+- Access to LM Studio, a vLLM OpenAI-compatible server, or GLM Coding Plan
 
 ## Build and run
 
@@ -26,9 +26,9 @@ The script also creates `dist/CrystalTranslator-macOS.zip`. To choose a differen
 
 ## Use
 
-1. In **Settings**, select LM Studio or GLM Coding Plan. LM Studio uses `http://127.0.0.1:1234` by default; GLM uses the Coding Plan endpoint and `glm-5.3-flash`.
-2. For GLM, enter the API key in Settings; it is stored in macOS Keychain, not `settings.json`. Test the connection and select controller and translator models. LM Studio defaults match the design document (`hemmingway-1.5-i1` and `index-translate-9b`).
-3. Import one or more `.txt` files. Choose whether they are one continuous work or separate jobs.
+1. In **Settings**, select a service. LM Studio defaults to `http://127.0.0.1:1234`. For vLLM, enter a base URL such as `http://127.0.0.1:8000/v1` (`/v1` is added if absent). For a remote instance, use HTTPS or forward its port to localhost. Set the context budget to match the model's serving limit. Add an API key if your vLLM server requires one. GLM Coding Plan uses `glm-5.3-flash` and requires an API key.
+2. Test the connection and choose a model. **Single model** shares the model and context budget across planning, scouting, translation, and review; temperatures remain configurable by role. **Dual model** lets you choose a separate translation model. With vLLM, use the model ID served by the endpoint; the connection check lists the IDs and picks the sole model if the field is blank.
+3. Import one or more `.txt` files. The chapter list defaults to natural filename order (e.g. 2 before 10). You can sort by filename, modification time, or import order, then drag the left handles or use the arrow buttons to adjust it. A continuous work shares one outline and memory in that order. Multiple independent jobs enter the run queue in the displayed order.
 4. Start the task. The app creates an outline, scouts each batch, translates, runs deterministic checks, asks the controller to review, retries failures, and writes merged partial output as it goes. Pause/resume, review, editing, and retranslation are available in the app.
 
 ## Queue and activity
@@ -41,11 +41,16 @@ The controller refines the outline across every source window in order, reservin
 
 ## Persistence
 
+Use **Save As** in **Settings** to create a named configuration from the current form, and use the picker to switch between saved configurations. Export each configuration as a separate JSON file for backup or sharing. Importing one adds a new configuration and leaves existing ones intact. API keys live in macOS Keychain per configuration and provider; copies and imported files do not carry keys. On upgrade, the previous settings become the default configuration and keep their existing Keychain entries. Switching configurations applies to the next task start; a running pipeline keeps its settings.
+
+Open **Settings → Prompts → Edit System Prompt** to customize the role instructions for planning, scouting, translation, review, and memory compression independently. The app still supplies the source, context, and output requirements. Reset any role to its built-in prompt or leave its editor blank to use the default. Save the configuration to persist the overrides and include them in JSON exports.
+
 Settings and resumable projects are stored in:
 
 ```text
 ~/Library/Application Support/CrystalAgenticTranslator/
-  settings.json
+  settings-profiles.json
+  settings.json  # legacy file, if present
   jobs/<job-id>/
     job.json
     source/
@@ -71,7 +76,7 @@ The client uses LM Studio's documented native v1 management routes:
 - `POST /api/v1/models/load` with `model` and `context_length`
 - `POST /api/v1/models/unload` with `instance_id`
 
-Inference uses the documented OpenAI-compatible `POST /v1/chat/completions` endpoint with streaming and JSON-schema response formats for controller tasks. Translator requests explicitly send `reasoning_effort: "none"` as specified by the design. Model management is only called for LM Studio when a user runs a task; GLM uses the configured URL prefix and does not receive LM Studio model list/load/unload calls. GLM Coding Plan requests use Bearer authentication and JSON-object response mode; credentials are kept in Keychain and omitted from encoded settings. With LM Studio `swap` scheduling, the app unloads only the configured counterpart model instances, never unrelated loaded models.
+LM Studio and vLLM use OpenAI-compatible streaming chat completions and JSON schema for controller tasks. vLLM discovery uses `GET /v1/models`; requests never call LM Studio's management endpoints or send its reasoning fields. Use a vLLM chat model with a chat template and structured output support. GLM uses the configured Coding Plan URL prefix, Bearer authentication, and JSON-object response mode. With LM Studio dual-model `swap` scheduling, the app unloads only the configured counterpart model instances. In single-model mode it reuses the shared loaded instance, provided it has sufficient context.
 
 Plain HTTP is accepted only for loopback hosts; remote servers must use HTTPS. Base URLs containing embedded credentials, a query, or a fragment are rejected. The workspace diary records operational statuses and errors with timestamps, rotates its JSONL files, and redacts credential patterns.
 
@@ -83,6 +88,7 @@ Official documentation:
 - [Unload a model](https://lmstudio.ai/docs/developer/rest/unload)
 - [Chat completions](https://lmstudio.ai/docs/developer/openai-compat/chat-completions)
 - [Structured output](https://lmstudio.ai/docs/developer/openai-compat/structured-output)
+- [vLLM OpenAI-compatible server](https://docs.vllm.ai/en/stable/serving/online_serving/)
 - [GLM Coding Plan quick start](https://docs.bigmodel.cn/cn/coding-plan/quick-start)
 - [GLM-5.3-Flash](https://docs.bigmodel.cn/cn/guide/models/vlm/glm-5.3-flash)
 

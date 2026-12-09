@@ -36,14 +36,47 @@ public struct ChatPrompt: Sendable {
     }
 }
 
+public enum SystemPromptRole: String, CaseIterable, Sendable {
+    case planner, scout, translator, reviewer, memoryCompression
+
+    public var defaultText: String {
+        switch self {
+        case .planner: """
+            你是一个长篇文学翻译项目的「主编 Agent」。你不亲自翻译正文，你的职责是：通读原文、制定翻译规范、锁定专名译名、维护剧情记忆、审校译文质量。
+            工作原则：一切判断以原文为准，不臆测原文没有的情节，不续写故事；专名译名一旦确定就永久沿用，不得擅自更换；除逐字引用原文的字段外，所有输出一律使用目标语言；只输出符合要求的 JSON，不要输出多余文字。
+            译名原则：日语人名的汉字照搬并转为简体，纯假名人名音译并选用常见人名用字；西文人名按通行译名音译，名与姓用“·”连接，头衔和绰号意译；地名、组织、物品、招式有明确含义则意译，无明确含义则音译；同一人物的全名、名、姓、昵称和头衔分别列出并保持一致；source 必须逐字照抄原文（含大小写），不得改写或补全。
+            """
+        case .scout:
+            "你是长篇翻译项目的预读与剧情记忆 Agent。准确依照原文，不臆测或续写故事，只输出合法 JSON，不要解释。译名原则：专名使用已锁定译名；source 必须逐字引用原文（含大小写），不得改写或补全。"
+        case .translator:
+            "你是文学翻译引擎。下面是背景资料，只用来理解语境、保持前后一致，严禁翻译或输出其中任何内容。"
+        case .reviewer:
+            "你是严谨的文学翻译审校编辑。逐段核对原文，不凭流畅度掩盖误译漏译。只输出合法 JSON。"
+        case .memoryCompression:
+            "你是剧情记忆压缩助手。保留重要事实，不添加内容，输出完整压缩后的记忆，不要解释。"
+        }
+    }
+}
+
+public extension AppSettings {
+    func systemPrompt(for role: SystemPromptRole) -> String {
+        guard let text = systemPrompts[role.rawValue],
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return role.defaultText }
+        return text
+    }
+
+    mutating func setSystemPrompt(_ text: String, for role: SystemPromptRole) {
+        if text == role.defaultText || text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            systemPrompts.removeValue(forKey: role.rawValue)
+        } else {
+            systemPrompts[role.rawValue] = text
+        }
+    }
+}
+
 public enum PromptBuilder {
     public static func planner(text: String, windowIndex: Int, windowCount: Int? = nil, existing: TranslationGuide?, settings: AppSettings, fileName: String = "", sections: [DocumentSection] = []) -> ChatPrompt {
         let explicitSections = sections.filter(\.isExplicit)
-        let system = """
-        你是一个长篇文学翻译项目的「主编 Agent」。你不亲自翻译正文，你的职责是：通读原文、制定翻译规范、锁定专名译名、维护剧情记忆、审校译文质量。
-        工作原则：一切判断以原文为准，不臆测原文没有的情节，不续写故事；专名译名一旦确定就永久沿用，不得擅自更换；除逐字引用原文的字段外，所有输出一律使用目标语言；只输出符合要求的 JSON，不要输出多余文字。
-        译名原则：日语人名的汉字照搬并转为简体，纯假名人名音译并选用常见人名用字；西文人名按通行译名音译，名与姓用“·”连接，头衔和绰号意译；地名、组织、物品、招式有明确含义则意译，无明确含义则音译；同一人物的全名、名、姓、昵称和头衔分别列出并保持一致；source 必须逐字照抄原文（含大小写），不得改写或补全。
-        """
         let existingText: String
         if let existing {
             let characterNames = existing.characters.flatMap { character in
@@ -74,13 +107,10 @@ public enum PromptBuilder {
         >>>
         输出 title_zh、source_language、genre、synopsis（300字内）、style（narration/tone/diction/dialogue/punctuation）、characters（所有有名字的出场人物，含 source/target/gender/role/voice/aliases；gender 只能是男、女、未知；全名和每个别称都要列出并保持译名一致）、terms（地名、组织、物品、技能招式、特殊称谓等专名，含 source/target/category/note；category 只能是人名、地名、组织、物品、术语、称谓、其他，不收录普通词汇）、rules（3至8条具体可执行的翻译守则）、sections（只描述本窗口出现且有证据的小节，含 section_id、source_title、section_type、summary、evidence；判断多个小节是否各自构成独立故事/篇章时必须依据明确标题或原文证据，不确定时说明不确定；evidence 必须逐字引用当前窗口）。角色译名和其他专名先到先得。source 必须逐字照抄原文（含大小写），不得收录当前窗口原文中不存在的专名或 section_id。
         """
-        return ChatPrompt(system: system, user: user)
+        return ChatPrompt(system: settings.systemPrompt(for: .planner), user: user)
     }
 
     public static func scout(chunk: TranslationChunk, index: Int, total: Int, guide: TranslationGuide, memory: String, settings: AppSettings) -> ChatPrompt {
-        let system = """
-        你是长篇翻译项目的预读与剧情记忆 Agent。准确依照原文，不臆测或续写故事，只输出合法 JSON，不要解释。译名原则：专名使用已锁定译名；source 必须逐字引用原文（含大小写），不得改写或补全。
-        """
         let user = """
         【任务】预读第 \(index)/\(total) 个片段，为翻译做准备并更新剧情记忆。
         【作品】\(guide.titleZh)｜\(guide.genre)
@@ -95,12 +125,12 @@ public enum PromptBuilder {
         >>>
         summary 不超过 \(settings.summaryMaxCharacters) 字，说明人物、地点、事件和结尾停在哪里，人名使用已锁定的中文译名；new_terms 只列本片段出现但已锁定列表没有的新人物、地名、组织、物品和专有术语，category 只能是人名、地名、组织、物品、术语、称谓、其他，不收录普通词汇或重复条目；translation_notes 最多3条、每条不超过60字，提醒指代、双关、语气变化或需要前文才能理解之处；memory 是截至本片段结束的完整剧情记忆，不是本片段摘要，固定保留“# 剧情记忆 / ## 主线进展 / ## 人物状态 / ## 伏笔与悬念 / ## 最新进展”结构（主线按时间顺序，人物状态逐人记录，保留未解伏笔，最新进展两三句话），严格不超过 \(settings.memoryMaxCharacters) 字，先压缩早期情节。没有新专名或翻译提示时分别输出空数组。
         """
-        return ChatPrompt(system: system, user: user)
+        return ChatPrompt(system: settings.systemPrompt(for: .scout), user: user)
     }
 
-    public static func memoryCompression(_ memory: String, limit: Int) -> ChatPrompt {
+    public static func memoryCompression(_ memory: String, limit: Int, settings: AppSettings = AppSettings()) -> ChatPrompt {
         ChatPrompt(
-            system: "你是剧情记忆压缩助手。保留重要事实，不添加内容，输出完整压缩后的记忆，不要解释。",
+            system: settings.systemPrompt(for: .memoryCompression),
             user: "以下记忆有\(memory.count)字，压缩到\(limit)字以内并保留四个小节“主线进展、人物状态、伏笔与悬念、最新进展”；按时间顺序记录主线，优先合并删减较早细节，不得添加内容，输出压缩后的完整 memory：\n\(memory)"
         )
     }
@@ -117,7 +147,7 @@ public enum PromptBuilder {
         let notes = chunk.translationNotes.map { "【注意】\($0)" }.joined(separator: "\n")
         let revisions = revisionInstructions.map { "【注意】修订要求：\($0)" }.joined(separator: "\n")
         let system = """
-        你是文学翻译引擎。下面是背景资料，只用来理解语境、保持前后一致，严禁翻译或输出其中任何内容。
+        \(settings.systemPrompt(for: .translator))
         【作品】\(guide.titleZh)｜\(guide.genre)
         【前情】
         \(chunk.memoryBefore)
@@ -184,7 +214,7 @@ public enum PromptBuilder {
         revision_instructions 若需重译则给1–4条简短、可执行的修改指令，每条不超过60字；不需重译时为空数组。存在严重问题、整段漏译或越界时 verdict 必须是 revise。comment 一句话总评。
         """
         return ChatPrompt(
-            system: "你是严谨的文学翻译审校编辑。逐段核对原文，不凭流畅度掩盖误译漏译。只输出合法 JSON。",
+            system: settings.systemPrompt(for: .reviewer),
             user: user
         )
     }

@@ -6,6 +6,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var apiToken: String
     public var controllerModel: String
     public var translatorModel: String
+    public var modelMode: ModelMode
     public var controllerContext: Int
     public var controllerReasoning: String
     public var controllerTemperature: Double
@@ -25,6 +26,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var targetLanguage: String
     public var genre: String
     public var extraInstructions: String
+    public var systemPrompts: [String: String]
 
     public init(
         provider: ModelProvider = .lmStudio,
@@ -32,6 +34,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         apiToken: String = "",
         controllerModel: String = "hemmingway-1.5-i1",
         translatorModel: String = "index-translate-9b",
+        modelMode: ModelMode = .dual,
         controllerContext: Int = 32_768,
         controllerReasoning: String = "low",
         controllerTemperature: Double = 0.3,
@@ -50,13 +53,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         sourceLanguage: String = "auto",
         targetLanguage: String = "简体中文",
         genre: String = "小说",
-        extraInstructions: String = ""
+        extraInstructions: String = "",
+        systemPrompts: [String: String] = [:]
     ) {
         self.provider = provider
         self.baseURL = baseURL
         self.apiToken = apiToken
         self.controllerModel = controllerModel
         self.translatorModel = translatorModel
+        self.modelMode = modelMode
         self.controllerContext = controllerContext
         self.controllerReasoning = controllerReasoning
         self.controllerTemperature = controllerTemperature
@@ -76,13 +81,15 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.targetLanguage = targetLanguage
         self.genre = genre
         self.extraInstructions = extraInstructions
+        self.systemPrompts = systemPrompts
     }
 
     private enum CodingKeys: String, CodingKey {
-        case provider, baseURL, apiToken, controllerModel, translatorModel, controllerContext, controllerReasoning
+        case provider, baseURL, apiToken, controllerModel, translatorModel, modelMode, controllerContext, controllerReasoning
         case controllerTemperature, translatorContext, translatorTemperature, modelStrategy, maxChunkCharacters
         case contextCharacters, batchSize, passScore, maxRetries, overviewMaxWindows, pauseAfterOverview
         case memoryMaxCharacters, summaryMaxCharacters, sourceLanguage, targetLanguage, genre, extraInstructions
+        case systemPrompts
     }
 
     public init(from decoder: Decoder) throws {
@@ -94,6 +101,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
             apiToken: try container.decodeIfPresent(String.self, forKey: .apiToken) ?? "",
             controllerModel: try container.decodeIfPresent(String.self, forKey: .controllerModel) ?? defaults.controllerModel,
             translatorModel: try container.decodeIfPresent(String.self, forKey: .translatorModel) ?? defaults.translatorModel,
+            modelMode: try container.decodeIfPresent(ModelMode.self, forKey: .modelMode) ?? defaults.modelMode,
             controllerContext: try container.decodeIfPresent(Int.self, forKey: .controllerContext) ?? defaults.controllerContext,
             controllerReasoning: try container.decodeIfPresent(String.self, forKey: .controllerReasoning) ?? defaults.controllerReasoning,
             controllerTemperature: try container.decodeIfPresent(Double.self, forKey: .controllerTemperature) ?? defaults.controllerTemperature,
@@ -112,7 +120,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
             sourceLanguage: try container.decodeIfPresent(String.self, forKey: .sourceLanguage) ?? defaults.sourceLanguage,
             targetLanguage: try container.decodeIfPresent(String.self, forKey: .targetLanguage) ?? defaults.targetLanguage,
             genre: try container.decodeIfPresent(String.self, forKey: .genre) ?? defaults.genre,
-            extraInstructions: try container.decodeIfPresent(String.self, forKey: .extraInstructions) ?? defaults.extraInstructions
+            extraInstructions: try container.decodeIfPresent(String.self, forKey: .extraInstructions) ?? defaults.extraInstructions,
+            systemPrompts: try container.decodeIfPresent([String: String].self, forKey: .systemPrompts) ?? [:]
         )
     }
 
@@ -122,6 +131,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(baseURL, forKey: .baseURL)
         try container.encode(controllerModel, forKey: .controllerModel)
         try container.encode(translatorModel, forKey: .translatorModel)
+        try container.encode(modelMode, forKey: .modelMode)
         try container.encode(controllerContext, forKey: .controllerContext)
         try container.encode(controllerReasoning, forKey: .controllerReasoning)
         try container.encode(controllerTemperature, forKey: .controllerTemperature)
@@ -141,12 +151,39 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(targetLanguage, forKey: .targetLanguage)
         try container.encode(genre, forKey: .genre)
         try container.encode(extraInstructions, forKey: .extraInstructions)
+        if !systemPrompts.isEmpty { try container.encode(systemPrompts, forKey: .systemPrompts) }
     }
+}
+
+public extension AppSettings {
+    var effectiveControllerModel: String {
+        provider == .glmCodingPlan ? "glm-5.3-flash" : controllerModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var effectiveTranslatorModel: String {
+        modelMode == .single || provider == .glmCodingPlan ? effectiveControllerModel : translatorModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var effectiveTranslatorContext: Int { modelMode == .single ? controllerContext : translatorContext }
+}
+
+public enum ModelMode: String, Codable, CaseIterable, Sendable {
+    case dual
+    case single
 }
 
 public enum ModelProvider: String, Codable, CaseIterable, Sendable {
     case lmStudio
     case glmCodingPlan
+    case vllm
+
+    public var displayName: String {
+        switch self {
+        case .lmStudio: "LM Studio"
+        case .glmCodingPlan: "GLM Coding Plan"
+        case .vllm: "vLLM"
+        }
+    }
 }
 
 public enum ModelStrategy: String, Codable, CaseIterable, Sendable {

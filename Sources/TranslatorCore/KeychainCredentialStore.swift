@@ -10,6 +10,7 @@ public enum CredentialStoreError: Error, LocalizedError, Sendable {
         case .keychainStatus(let status): return "Could not access the macOS Keychain (status \(status))."
         case .missingCredential(.glmCodingPlan): return "No GLM Coding Plan API key is saved in Keychain. Add one in Settings before connecting or running a translation."
         case .missingCredential(.lmStudio): return "No LM Studio credential is saved in Keychain."
+        case .missingCredential(.vllm): return "No vLLM API key is saved in Keychain."
         }
     }
 }
@@ -21,8 +22,8 @@ public struct KeychainCredentialStore: Sendable {
         self.service = service
     }
 
-    public func credential(for provider: ModelProvider) throws -> String? {
-        var query = baseQuery(provider)
+    public func credential(for provider: ModelProvider, profileID: UUID? = nil) throws -> String? {
+        var query = baseQuery(provider, profileID: profileID)
         query[kSecReturnData] = true
         query[kSecMatchLimit] = kSecMatchLimitOne
         var result: CFTypeRef?
@@ -34,9 +35,9 @@ public struct KeychainCredentialStore: Sendable {
         return value
     }
 
-    public func save(_ credential: String, for provider: ModelProvider) throws {
+    public func save(_ credential: String, for provider: ModelProvider, profileID: UUID? = nil) throws {
         let data = Data(credential.utf8)
-        let query = baseQuery(provider)
+        let query = baseQuery(provider, profileID: profileID)
         let attributes: [CFString: Any] = [
             kSecValueData: data,
             kSecAttrAccessible: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
@@ -53,8 +54,8 @@ public struct KeychainCredentialStore: Sendable {
         }
     }
 
-    public func delete(for provider: ModelProvider) throws {
-        let status = SecItemDelete(baseQuery(provider) as CFDictionary)
+    public func delete(for provider: ModelProvider, profileID: UUID? = nil) throws {
+        let status = SecItemDelete(baseQuery(provider, profileID: profileID) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw CredentialStoreError.keychainStatus(status) }
     }
 
@@ -68,7 +69,8 @@ public struct KeychainCredentialStore: Sendable {
         return true
     }
 
-    private func baseQuery(_ provider: ModelProvider) -> [CFString: Any] {
-        [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: provider.rawValue]
+    private func baseQuery(_ provider: ModelProvider, profileID: UUID?) -> [CFString: Any] {
+        let account = profileID.map { "\($0.uuidString):\(provider.rawValue)" } ?? provider.rawValue
+        return [kSecClass: kSecClassGenericPassword, kSecAttrService: service, kSecAttrAccount: account]
     }
 }

@@ -180,10 +180,22 @@ public struct LMStudioClient: Sendable {
     }
 
     public func models() async throws -> [LMStudioModel] {
-        guard provider == .lmStudio else { return [LMStudioModel(key: "glm-5.3-flash", displayName: "GLM-5.3-Flash")] }
-        let response = try await request(path: "/api/v1/models", method: "GET")
-        struct ModelList: Decodable { var models: [LMStudioModel] }
-        return try JSONDecoder().decode(ModelList.self, from: response.data).models
+        switch provider {
+        case .lmStudio:
+            let response = try await request(path: "/api/v1/models", method: "GET")
+            struct ModelList: Decodable { var models: [LMStudioModel] }
+            return try JSONDecoder().decode(ModelList.self, from: response.data).models
+        case .glmCodingPlan:
+            return [LMStudioModel(key: "glm-5.3-flash", displayName: "GLM-5.3-Flash")]
+        case .vllm:
+            let response = try await request(path: "models", method: "GET")
+            struct ModelList: Decodable {
+                struct Model: Decodable { var id: String }
+                var data: [Model]
+            }
+            let ids = try JSONDecoder().decode(ModelList.self, from: response.data).data.map(\.id)
+            return Array(Set(ids)).sorted().map { LMStudioModel(key: $0, displayName: $0) }
+        }
     }
 
     @discardableResult
@@ -225,14 +237,19 @@ public struct LMStudioClient: Sendable {
             "stream": true
         ]
         let chatPath: String
-        if provider == .lmStudio {
+        switch provider {
+        case .lmStudio:
             body["stream_options"] = ["include_usage": true]
             if let reasoningEffort { body["reasoning_effort"] = reasoningEffort }
             if let responseSchema { body["response_format"] = ["type": "json_schema", "json_schema": responseSchema] }
             chatPath = "/v1/chat/completions"
-        } else {
+        case .glmCodingPlan:
             body["thinking"] = ["type": "enabled"]
             if responseSchema != nil { body["response_format"] = ["type": "json_object"] }
+            chatPath = "chat/completions"
+        case .vllm:
+            body["stream_options"] = ["include_usage": true]
+            if let responseSchema { body["response_format"] = ["type": "json_schema", "json_schema": responseSchema] }
             chatPath = "chat/completions"
         }
         let request = try makeRequest(path: chatPath, method: "POST", body: body)
@@ -259,8 +276,7 @@ public struct LMStudioClient: Sendable {
                           code.range(of: "^[A-Za-z0-9_.-]{1,32}$", options: .regularExpression) != nil {
                     details.append("code=\(code)")
                 }
-                let providerName = provider == .glmCodingPlan ? "GLM Coding Plan" : "LM Studio"
-                let summary = "\(providerName) model \(sanitizedDiagnostic(model)) returned an SSE error object"
+                let summary = "\(provider.displayName) model \(sanitizedDiagnostic(model)) returned an SSE error object"
                 throw LMStudioError.providerStreamError(details.isEmpty ? summary : "\(summary) (\(details.joined(separator: ", "))).")
             }
             if let usage = object["usage"] as? [String: Any] {
@@ -288,9 +304,8 @@ public struct LMStudioClient: Sendable {
             if hasValidProbeResult {
                 return ChatResult(content: content, reasoning: reasoning, finishReason: finishReason, promptTokens: promptTokens, completionTokens: completionTokens)
             }
-            let providerName = provider == .glmCodingPlan ? "GLM Coding Plan" : "LM Studio"
             throw LMStudioError.emptyCompletion(
-                provider: providerName,
+                provider: provider.displayName,
                 model: sanitizedDiagnostic(model),
                 finishReason: finishReason.map(sanitizedDiagnostic),
                 promptEstimate: promptEstimate,
@@ -337,11 +352,13 @@ public struct LMStudioClient: Sendable {
               root.user == nil, root.password == nil, root.query == nil, root.fragment == nil else { throw LMStudioError.invalidBaseURL }
         guard scheme == "https" || Self.isLoopbackHost(host) else { throw LMStudioError.insecureBaseURL }
         guard var components = URLComponents(url: root, resolvingAgainstBaseURL: false) else { throw LMStudioError.invalidBaseURL }
-        if provider == .glmCodingPlan {
-            let prefix = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
-            components.path = prefix + "/" + path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        } else {
+        if provider == .lmStudio {
             components.path = path
+        } else {
+            var prefix = components.percentEncodedPath
+            while prefix.hasSuffix("/") { prefix.removeLast() }
+            if provider == .vllm && !prefix.hasSuffix("/v1") { prefix += "/v1" }
+            components.percentEncodedPath = prefix + "/" + path
         }
         guard let url = components.url else { throw LMStudioError.invalidBaseURL }
         var request = URLRequest(url: url)
@@ -378,11 +395,11 @@ public enum ModelScheduler {
     public static func prepare(role: String, settings: AppSettings, client: LMStudioClient) async throws {
         guard settings.provider == .lmStudio else { return }
         let isController = role == "controller"
-        let requestedModel = isController ? settings.controllerModel : settings.translatorModel
-        let contextLength = isController ? settings.controllerContext : settings.translatorContext
+        let requestedModel = isController ? settings.effectiveControllerModel : settings.effectiveTranslatorModel
+        let contextLength = isController ? settings.controllerContext : settings.effectiveTranslatorContext
         let models = try await client.models()
         if settings.modelStrategy == .swap {
-            let otherModel = isController ? settings.translatorModel : settings.controllerModel
+            let otherModel = isController ? settings.effectiveTranslatorModel : settings.effectiveControllerModel
             if otherModel != requestedModel {
                 let otherInstances = models.first(where: { $0.key == otherModel })?.loadedInstances ?? []
                 for instance in otherInstances { try await client.unload(instanceID: instance.id) }

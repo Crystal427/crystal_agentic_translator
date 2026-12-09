@@ -1,6 +1,18 @@
 import SwiftUI
 import TranslatorCore
 
+private enum SettingsInputError: LocalizedError {
+    case missingModel
+    case invalidContext
+
+    var errorDescription: String? {
+        switch self {
+        case .missingModel: "请先在设置中选择模型，或填写服务提供的模型 ID。"
+        case .invalidContext: "请在设置中填写有效的模型上下文（1,024 至 2,000,000 tokens）。"
+        }
+    }
+}
+
 @main
 struct CrystalTranslatorApp: App {
     @State private var model = TranslatorAppModel()
@@ -31,6 +43,12 @@ struct CrystalTranslatorApp: App {
         .defaultSize(width: 412, height: 252)
         Settings {
             SettingsView(model: model)
+                .task { await model.load() }
+                .alert("操作未完成", isPresented: Binding(get: { model.errorMessage != nil }, set: { if !$0 { model.errorMessage = nil } })) {
+                    Button("好", role: .cancel) { model.errorMessage = nil }
+                } message: {
+                    Text(model.errorMessage ?? "")
+                }
         }
     }
 }
@@ -70,7 +88,15 @@ final class TranslatorAppModel {
         case unavailable(String)
     }
 
-    var settings = AppSettings()
+    var settings = AppSettings() {
+        didSet {
+            if oldValue.provider != settings.provider || oldValue.baseURL != settings.baseURL { resetConnection() }
+        }
+    }
+    private(set) var settingsProfiles: SettingsProfiles?
+    var profileName = ""
+    private(set) var isUpdatingProfiles = false
+    private var connectionGeneration = UUID()
     var jobs: [TranslationJob] = []
     var selectedJobID: UUID?
     var selectedChunkIndex = 0
@@ -119,11 +145,17 @@ final class TranslatorAppModel {
         guard !hasLoaded else { return }
         hasLoaded = true
         do {
-            settings = try await store.loadSettings()
-            if try credentialStore.migrateLegacyCredential(in: &settings) {
-                try await store.saveSettings(settings)
+            if let profiles = try await store.loadSettingsProfiles() {
+                applyProfiles(profiles)
+            } else {
+                var original = try await store.loadSettings()
+                if try credentialStore.migrateLegacyCredential(in: &original) {
+                    try await store.saveSettings(original)
+                }
+                let profiles = SettingsProfiles(original: original)
+                try await store.saveSettingsProfiles(profiles)
+                applyProfiles(profiles)
             }
-            refreshProviderCredentialState()
             jobs = try await store.loadJobs()
             diaryEntries = try await diaryStore.load()
             for index in jobs.indices where [.planning, .running].contains(jobs[index].status) {
@@ -197,35 +229,91 @@ final class TranslatorAppModel {
     }
 
     func connect() async {
+        guard !isConnecting else { return }
+        let generation = connectionGeneration
+        let provider = settings.provider
         isConnecting = true
-        defer { isConnecting = false }
+        defer { if connectionGeneration == generation { isConnecting = false } }
         do {
-            availableModels = try await client().testConnection()
+            let models = try await client().testConnection()
+            guard connectionGeneration == generation else { return }
+            availableModels = models
+            if provider == .vllm, models.count == 1 {
+                if settings.effectiveControllerModel.isEmpty { settings.controllerModel = models[0].key }
+                if settings.modelMode == .dual && settings.effectiveTranslatorModel.isEmpty { settings.translatorModel = models[0].key }
+            }
             connectionText = "已连接 · \(availableModels.filter { $0.type == "llm" }.count) 个模型"
-            await recordDiary(level: .info, category: .connection, message: "\(settings.provider.rawValue) 连接成功")
+            await recordDiary(level: .info, category: .connection, message: "\(provider.displayName) 连接成功")
         } catch {
+            guard connectionGeneration == generation else { return }
             connectionText = "连接失败"
             errorMessage = WorkspaceDiaryStore.redact(error.localizedDescription)
             await recordDiary(level: .error, category: .connection, message: WorkspaceDiaryStore.redact(error.localizedDescription))
         }
     }
 
+    var hasUnsavedSettings: Bool {
+        guard let active = settingsProfiles?.active else { return false }
+        return settings != active.file.settings || profileName != active.name
+    }
+
+    var draftProfileFile: SettingsProfileFile {
+        var draft = settings
+        draft.batchSize = min(4, max(2, draft.batchSize))
+        draft.maxChunkCharacters = max(256, draft.maxChunkCharacters)
+        draft.contextCharacters = max(0, draft.contextCharacters)
+        draft.passScore = min(100, max(0, draft.passScore))
+        return SettingsProfileFile(name: profileName, settings: draft)
+    }
+
     func saveSettings() async {
+        await updateProfiles(message: "设置已保存") { try $0.saveActive(draftProfileFile); return nil }
+    }
+
+    func selectProfile(_ id: UUID) async {
+        await updateProfiles(message: "已切换设置方案") { $0.select(id); return nil }
+    }
+
+    func addProfile(_ file: SettingsProfileFile) async {
+        await updateProfiles(message: "已保存新设置方案") { _ = try $0.add(file); return nil }
+    }
+
+    func deleteActiveProfile() async {
+        await updateProfiles(message: "已删除设置方案") { try $0.removeActive() }
+    }
+
+    private func updateProfiles(message: String, _ update: (inout SettingsProfiles) throws -> SettingsProfile?) async {
+        guard !isUpdatingProfiles, var profiles = settingsProfiles else { return }
+        isUpdatingProfiles = true
+        defer { isUpdatingProfiles = false }
         do {
-            settings.batchSize = min(4, max(2, settings.batchSize))
-            settings.maxChunkCharacters = max(256, settings.maxChunkCharacters)
-            settings.contextCharacters = max(0, settings.contextCharacters)
-            settings.passScore = min(100, max(0, settings.passScore))
-            settings.apiToken = ""
-            try await store.saveSettings(settings)
-            await recordDiary(level: .info, category: .settings, message: "设置已保存")
+            let removed = try update(&profiles)
+            try await store.saveSettingsProfiles(profiles)
+            applyProfiles(profiles)
+            if let removed {
+                for provider in ModelProvider.allCases {
+                    try credentialStore.delete(for: provider, profileID: removed.credentialScope)
+                }
+            }
+            await recordDiary(level: .info, category: .settings, message: message)
         } catch {
             errorMessage = WorkspaceDiaryStore.redact(error.localizedDescription)
             await recordDiary(level: .error, category: .settings, message: WorkspaceDiaryStore.redact(error.localizedDescription))
         }
     }
 
-    func importFiles(_ urls: [URL], sameStory: Bool, name: String) async {
+    private func applyProfiles(_ profiles: SettingsProfiles) {
+        let changed = settingsProfiles?.activeID != profiles.activeID
+        settingsProfiles = profiles
+        settings = profiles.active.file.settings
+        profileName = profiles.active.name
+        if changed {
+            resetConnection()
+            refreshProviderCredentialState()
+        }
+    }
+
+    func importFiles(_ urls: [URL], sameStory: Bool, name: String) async -> Bool {
         do {
             var sources: [SourceDocument] = []
             for url in urls {
@@ -234,23 +322,31 @@ final class TranslatorAppModel {
                 let text = try TextProcessor.decode(Data(contentsOf: url))
                 sources.append(SourceDocument(name: url.lastPathComponent, text: text))
             }
-            guard !sources.isEmpty else { return }
+            guard !sources.isEmpty else { return false }
             let pipeline = try makePipeline(requiringCredentials: false)
+            let importSettings = settings
             if sameStory {
-                let job = try await pipeline.createJob(name: name, sources: sources, series: true, settings: settings)
+                let job = try await pipeline.createJob(name: name, sources: sources, series: true, settings: importSettings)
                 selectedJobID = job.id
             } else {
+                var importedIDs: [UUID] = []
                 for source in sources {
-                    let job = try await pipeline.createJob(name: URL(fileURLWithPath: source.name).deletingPathExtension().lastPathComponent, sources: [source], series: false, settings: settings)
-                    selectedJobID = job.id
+                    let job = try await pipeline.createJob(name: URL(fileURLWithPath: source.name).deletingPathExtension().lastPathComponent, sources: [source], series: false, settings: importSettings)
+                    importedIDs.append(job.id)
+                }
+                selectedJobID = importedIDs.first
+                if importedIDs.count > 1 {
+                    for id in importedIDs { _ = jobQueue.enqueue(id) }
                 }
             }
             await refresh()
             page = .progress
             await recordDiary(level: .info, category: .importing, message: "导入完成（\(sources.count) 个文件）")
+            return true
         } catch {
             errorMessage = WorkspaceDiaryStore.redact(error.localizedDescription)
             await recordDiary(level: .error, category: .importing, message: WorkspaceDiaryStore.redact(error.localizedDescription))
+            return false
         }
     }
 
@@ -369,32 +465,35 @@ final class TranslatorAppModel {
 
     func selectProvider(_ provider: ModelProvider) {
         guard settings.provider != provider else { return }
-        let oldProvider = settings.provider
         settings.provider = provider
-        settings.apiToken = ""
-        if provider == .glmCodingPlan {
-            if settings.baseURL == "http://127.0.0.1:1234" || oldProvider == .lmStudio {
-                settings.baseURL = "https://open.bigmodel.cn/api/coding/paas/v4"
-            }
+        switch provider {
+        case .glmCodingPlan:
+            settings.baseURL = "https://open.bigmodel.cn/api/coding/paas/v4"
             settings.controllerModel = "glm-5.3-flash"
             settings.translatorModel = "glm-5.3-flash"
             settings.controllerTemperature = 1
             settings.translatorTemperature = 1
             settings.controllerReasoning = "max"
-        } else {
-            if settings.baseURL == "https://open.bigmodel.cn/api/coding/paas/v4" {
-                settings.baseURL = "http://127.0.0.1:1234"
-            }
-            settings.controllerModel = "hemmingway-1.5-i1"
-            settings.translatorModel = "index-translate-9b"
+        case .lmStudio, .vllm:
+            settings.baseURL = provider == .lmStudio ? "http://127.0.0.1:1234" : "http://127.0.0.1:8000/v1"
+            settings.controllerModel = provider == .lmStudio ? "hemmingway-1.5-i1" : ""
+            settings.translatorModel = provider == .lmStudio ? "index-translate-9b" : ""
             settings.controllerTemperature = 0.3
             settings.translatorTemperature = 0
             settings.controllerReasoning = "low"
+            if provider == .vllm { settings.modelMode = .single }
         }
-        availableModels = []
-        connectionText = "未连接"
         refreshProviderCredentialState()
     }
+
+    private func resetConnection() {
+        connectionGeneration = UUID()
+        isConnecting = false
+        availableModels = []
+        connectionText = "未连接"
+    }
+
+    private var credentialScope: UUID? { settingsProfiles?.active.credentialScope }
 
     var hasProviderCredential: Bool {
         providerCredentialState == .available
@@ -411,7 +510,7 @@ final class TranslatorAppModel {
 
     private func refreshProviderCredentialState() {
         do {
-            providerCredentialState = try credentialStore.credential(for: settings.provider)?.isEmpty == false ? .available : .missing
+            providerCredentialState = try credentialStore.credential(for: settings.provider, profileID: credentialScope)?.isEmpty == false ? .available : .missing
         } catch {
             let message = WorkspaceDiaryStore.redact(error.localizedDescription)
             providerCredentialState = .unavailable(message)
@@ -424,7 +523,8 @@ final class TranslatorAppModel {
         let value = credential.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
         do {
-            try credentialStore.save(value, for: settings.provider)
+            try credentialStore.save(value, for: settings.provider, profileID: credentialScope)
+            resetConnection()
             providerCredentialState = .available
             await recordDiary(level: .info, category: .settings, message: "模型凭据已保存至 Keychain")
         } catch {
@@ -437,7 +537,8 @@ final class TranslatorAppModel {
 
     func clearProviderCredential() async {
         do {
-            try credentialStore.delete(for: settings.provider)
+            try credentialStore.delete(for: settings.provider, profileID: credentialScope)
+            resetConnection()
             providerCredentialState = .missing
             await recordDiary(level: .info, category: .settings, message: "模型凭据已从 Keychain 移除")
         } catch {
@@ -466,7 +567,7 @@ final class TranslatorAppModel {
     }
 
     private func client() throws -> LMStudioClient {
-        let token = try credentialStore.credential(for: settings.provider) ?? ""
+        let token = try credentialStore.credential(for: settings.provider, profileID: credentialScope) ?? ""
         if settings.provider == .glmCodingPlan && token.isEmpty {
             throw CredentialStoreError.missingCredential(.glmCodingPlan)
         }
@@ -481,6 +582,13 @@ final class TranslatorAppModel {
     private func makePipeline(requiringCredentials: Bool = true) throws -> TranslationPipeline {
         let modelClient: LMStudioClient
         if requiringCredentials {
+            if settings.effectiveControllerModel.isEmpty || settings.effectiveTranslatorModel.isEmpty {
+                throw SettingsInputError.missingModel
+            }
+            let contextRange = 1_024...2_000_000
+            guard contextRange.contains(settings.controllerContext), contextRange.contains(settings.effectiveTranslatorContext) else {
+                throw SettingsInputError.invalidContext
+            }
             modelClient = try client()
         } else {
             modelClient = LMStudioClient(baseURL: settings.baseURL, provider: settings.provider)
