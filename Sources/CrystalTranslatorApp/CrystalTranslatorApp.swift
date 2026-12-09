@@ -10,7 +10,7 @@ private enum SettingsInputError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .missingModel: "请先在设置中选择模型，或填写服务提供的模型 ID。"
-        case .invalidContext: "请在设置中填写有效的模型上下文（1,024 至 2,000,000 tokens）。"
+        case .invalidContext: "请在设置中填写有效的模型上下文长度，至少 1,024 tokens。"
         case .insufficientPlannerContext: "主控上下文不足以容纳提示词、原文和模型输出。请增大上下文上限或缩短规划提示词。"
         case .blankSource(let name): "「\(name)」没有正文。请移除该文件或补齐内容，再创建任务。"
         }
@@ -615,8 +615,7 @@ final class TranslatorAppModel {
             if settings.effectiveControllerModel.isEmpty || settings.effectiveTranslatorModel.isEmpty {
                 throw SettingsInputError.missingModel
             }
-            let contextRange = 1_024...2_000_000
-            guard contextRange.contains(settings.controllerContext), contextRange.contains(settings.effectiveTranslatorContext) else {
+            guard settings.hasValidContextLengths else {
                 throw SettingsInputError.invalidContext
             }
             modelClient = try client()

@@ -1358,9 +1358,22 @@ struct SettingsView: View {
                     }
                     Picker("主控思考强度", selection: $model.settings.controllerReasoning) { ForEach(["low", "medium", "high"], id: \.self) { Text($0).tag($0) } }
                 }
-                let sharedContext = model.settings.modelMode == .single
-                contextField(sharedContext ? "共用上下文" : "主控上下文", value: $model.settings.controllerContext)
-                if !sharedContext { contextField("翻译上下文", value: $model.settings.translatorContext) }
+                if model.settings.provider == .vllm {
+                    HStack {
+                        TextField("规划上下文（tokens）", value: $model.settings.controllerContext, format: .number.grouping(.never))
+                        let controllerID = model.settings.effectiveControllerModel
+                        if let limit = model.availableModels.first(where: { $0.id == controllerID })?.maxModelLength, limit >= 1_024 {
+                            Button("使用服务端的 \(limit.formatted())") { model.settings.controllerContext = limit }
+                                .disabled(model.settings.controllerContext == limit)
+                        }
+                    }
+                    Text("上下文用于规划切窗。思考和正文的生成额度由 vLLM 服务端决定。")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    let sharedContext = model.settings.modelMode == .single
+                    contextField(sharedContext ? "共用上下文" : "主控上下文", value: $model.settings.controllerContext)
+                    if !sharedContext { contextField("翻译上下文", value: $model.settings.translatorContext) }
+                }
                 LabeledContent("主控温度") { Slider(value: $model.settings.controllerTemperature, in: 0...1, step: 0.1).frame(maxWidth: 260); Text(model.settings.controllerTemperature.formatted(.number.precision(.fractionLength(1)))) }
                 LabeledContent("翻译温度") { Slider(value: $model.settings.translatorTemperature, in: 0...(model.settings.provider == .lmStudio ? 0.5 : 1), step: 0.1).frame(maxWidth: 260); Text(model.settings.translatorTemperature.formatted(.number.precision(.fractionLength(1)))) }
             }
@@ -1473,13 +1486,9 @@ struct SettingsView: View {
         }
     }
 
-    @ViewBuilder private func contextField(_ title: String, value: Binding<Int>) -> some View {
-        if model.settings.provider == .vllm {
-            TextField(title + "（tokens）", value: value, format: .number.grouping(.never))
-        } else {
-            let maxContext = model.settings.provider == .glmCodingPlan ? 1_000_000 : 65_536
-            LabeledContent(title) { Stepper(value.wrappedValue.formatted(), value: value, in: 32_768...maxContext, step: 8_192) }
-        }
+    private func contextField(_ title: String, value: Binding<Int>) -> some View {
+        let maxContext = model.settings.provider == .glmCodingPlan ? 1_000_000 : 65_536
+        return LabeledContent(title) { Stepper(value.wrappedValue.formatted(), value: value, in: 32_768...maxContext, step: 8_192) }
     }
 
     private func reportFileError(_ error: Error) {

@@ -310,8 +310,10 @@ public struct TranslationPipeline: Sendable {
     }
 
     private func plannerWindow(fileIndex: Int, fileName: String, characters: [Character], startOffset: Int, existing: TranslationGuide?, sections: [DocumentSection], windowIndex: Int, settings: AppSettings) throws -> PlannerWindow {
+        guard settings.controllerContext >= 1_024 else { throw TranslationPipelineError.plannerContextExceeded }
         let outputReservation = min(8_000, max(1_024, settings.controllerContext / 4))
-        var endOffset = min(characters.count, startOffset + max(1, settings.controllerContext / 2))
+        let remainingCharacters = characters.count - startOffset
+        var endOffset = startOffset + min(remainingCharacters, settings.controllerContext / 2)
         var windowSections: [DocumentSection] = []
         for _ in 0..<64 {
             windowSections = sections.filter { $0.isExplicit && $0.startOffset < endOffset && $0.endOffset > startOffset }
@@ -323,7 +325,7 @@ public struct TranslationPipeline: Sendable {
                 endOffset = startOffset + max(1, (endOffset - startOffset) / 2)
                 continue
             }
-            let candidateEnd = min(characters.count, startOffset + sourceBudget)
+            let candidateEnd = startOffset + min(remainingCharacters, sourceBudget)
             if candidateEnd >= endOffset { break }
             guard candidateEnd > startOffset else { throw TranslationPipelineError.plannerContextExceeded }
             endOffset = candidateEnd
@@ -434,7 +436,7 @@ public struct TranslationPipeline: Sendable {
                             model: settings.effectiveTranslatorModel,
                             prompt: prompt,
                             temperature: temperature,
-                            maxTokens: TranslationOutputBudget.maxTokens(source: chunk.source, provider: settings.provider),
+                            maxTokens: settings.provider == .vllm ? nil : TranslationOutputBudget.maxTokens(source: chunk.source, provider: settings.provider),
                             contextLength: settings.effectiveTranslatorContext,
                             reasoningEffort: "none",
                             onDelta: streamHandler(jobID: job.id, role: "翻译模型", onEvent: onEvent)
@@ -554,7 +556,7 @@ public struct TranslationPipeline: Sendable {
                 model: settings.effectiveControllerModel,
                 prompt: prompt,
                 temperature: settings.controllerTemperature,
-                maxTokens: settings.memoryMaxCharacters * 2,
+                maxTokens: settings.provider == .vllm ? nil : settings.memoryMaxCharacters * 2,
                 contextLength: settings.controllerContext,
                 reasoningEffort: settings.controllerReasoning,
                 onDelta: streamHandler(jobID: jobID, role: "主控", onEvent: onEvent)
@@ -601,7 +603,7 @@ public struct TranslationPipeline: Sendable {
                 model: settings.effectiveTranslatorModel,
                 prompt: prompt,
                 temperature: 0.3,
-                maxTokens: TranslationOutputBudget.maxTokens(source: part.source, provider: settings.provider),
+                maxTokens: settings.provider == .vllm ? nil : TranslationOutputBudget.maxTokens(source: part.source, provider: settings.provider),
                 contextLength: settings.effectiveTranslatorContext,
                 reasoningEffort: "none",
                 onDelta: streamHandler(jobID: jobID, role: "翻译模型", onEvent: onEvent)
@@ -785,7 +787,7 @@ public struct TranslationPipeline: Sendable {
                     model: model,
                     prompt: retryPrompt,
                     temperature: temperature,
-                    maxTokens: maxTokens,
+                    maxTokens: client.provider == .vllm ? nil : maxTokens,
                     contextLength: contextLength,
                     reasoningEffort: reasoningEffort,
                     responseSchema: schema,

@@ -165,6 +165,12 @@ public extension AppSettings {
     }
 
     var effectiveTranslatorContext: Int { modelMode == .single ? controllerContext : translatorContext }
+
+    var hasValidContextLengths: Bool {
+        if provider == .vllm { return controllerContext >= 1_024 }
+        let range = 1_024...2_000_000
+        return range.contains(controllerContext) && range.contains(effectiveTranslatorContext)
+    }
 }
 
 public enum ModelMode: String, Codable, CaseIterable, Sendable {

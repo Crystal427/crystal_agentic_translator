@@ -493,9 +493,10 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let client = LMStudioClient(baseURL: "https://example.test/llm/v1/", apiToken: "test-vllm-key", provider: .vllm, transport: transport)
         let models = try await client.testConnection()
         XCTAssertEqual(models.map(\.key), ["served/model"])
+        XCTAssertNil(models.first?.maxModelLength)
         let pipeline = TranslationPipeline(store: store, client: client)
         var settings = AppSettings(provider: .vllm, controllerModel: "served/model", translatorModel: "unused",
-                                   modelMode: .single, translatorContext: 512)
+                                   modelMode: .single, controllerContext: 128_000, translatorContext: 512)
         for role in SystemPromptRole.allCases { settings.setSystemPrompt("CUSTOM \(role.rawValue)", for: role) }
         var order = ChapterImportOrder()
         order.append([URL(fileURLWithPath: "/chapters/02.txt"), URL(fileURLWithPath: "/chapters/01.txt")]) { _ in nil }
@@ -522,6 +523,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
             return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         }
         XCTAssertTrue(bodies.allSatisfy { ($0["model"] as? String) == "served/model" && $0["reasoning_effort"] == nil && $0["thinking"] == nil })
+        XCTAssertTrue(bodies.allSatisfy { $0["max_tokens"] == nil && $0["max_completion_tokens"] == nil })
         let prompts = bodies.compactMap { $0["messages"] as? [[String: String]] }
         for (tag, role): (String, SystemPromptRole) in [("通读原文", .planner), ("预读第", .scout), ("【源文】", .translator), ("审校第", .reviewer)] {
             let matched = prompts.filter { $0.last?["content"]?.contains(tag) == true }
@@ -590,6 +592,27 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertNoThrow(try pipeline.validateInitialPlannerContext(settings: settings))
         settings.setSystemPrompt(String(repeating: "長", count: 4_000), for: .planner)
         XCTAssertThrowsError(try pipeline.validateInitialPlannerContext(settings: settings))
+    }
+
+    func testVLLMContextCanExceedTheFormerClientCeiling() throws {
+        let settings = AppSettings(provider: .vllm, modelMode: .single, controllerContext: 2_500_000, translatorContext: 0)
+        XCTAssertTrue(settings.hasValidContextLengths)
+        let pipeline = TranslationPipeline(store: JobStore(), client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm))
+        XCTAssertNoThrow(try pipeline.validateInitialPlannerContext(settings: settings))
+
+        var invalidSettings = settings
+        invalidSettings.controllerContext = 1_023
+        XCTAssertFalse(invalidSettings.hasValidContextLengths)
+    }
+
+    func testVLLMDiscoveryKeepsAdvertisedContextAlongsideIDOnlyModels() async throws {
+        let data = Data(#"{"data":[{"id":"long-model"},{"id":"other-model"},{"id":"long-model","max_model_len":2500000}]}"#.utf8)
+        let transport = APIErrorEchoTransport(payload: HTTPPayload(data: data, statusCode: 200))
+        let client = LMStudioClient(baseURL: "https://example.test", provider: .vllm, transport: transport)
+        let models = try await client.models()
+        XCTAssertEqual(models.map(\.key), ["long-model", "other-model"])
+        XCTAssertEqual(models[0].maxModelLength, 2_500_000)
+        XCTAssertNil(models[1].maxModelLength)
     }
 
     func testPlannerRetriesMalformedStructuredResponse() async throws {
@@ -1378,6 +1401,25 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
 }
 
 final class URLSessionTransportIntegrationTests: XCTestCase {
+    func testVLLMReceivesContentAfterLongReasoningStream() async throws {
+        let reasoning = String(repeating: "想", count: 512)
+        let frame = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\(reasoning)\"}}]}\n\n"
+        let finalFrame = "data: {\"choices\":[{\"delta\":{\"content\":\"你好。\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":42739,\"completion_tokens\":20483}}\n\ndata: [DONE]\n\n"
+        let body = Data((String(repeating: frame, count: 40) + finalFrame).utf8)
+        let server = try LocalSSEHTTPServer(body: body)
+        let port = try server.start()
+        defer { server.stop() }
+        let client = LMStudioClient(baseURL: "http://127.0.0.1:\(port)", provider: .vllm)
+        let response = try await client.chat(model: "reasoning-model", prompt: ChatPrompt(system: "Translate.", user: "Hello."),
+                                             temperature: 0.3, maxTokens: nil, contextLength: 128_000)
+
+        XCTAssertEqual(response.reasoning.count, 20_480)
+        XCTAssertEqual(response.promptTokens, 42_739)
+        XCTAssertEqual(response.completionTokens, 20_483)
+        XCTAssertEqual(response.content, "你好。")
+        XCTAssertEqual(response.finishReason, "stop")
+    }
+
     func testGLMConnectionAcceptsThinkingOnlyResponseAtSmallBudget() async throws {
         let payload: [String: Any] = [
             "marker": "你",

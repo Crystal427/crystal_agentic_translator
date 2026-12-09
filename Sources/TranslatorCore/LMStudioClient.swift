@@ -92,7 +92,7 @@ public enum LMStudioError: Error, LocalizedError, Sendable {
     case invalidBaseURL
     case insecureBaseURL
     case http(status: Int, message: String)
-    case emptyCompletion(provider: String, model: String, finishReason: String?, promptEstimate: Int, contextLength: Int, maxTokens: Int, promptTokens: Int, completionTokens: Int, reasoningCharacters: Int)
+    case emptyCompletion(provider: String, model: String, finishReason: String?, promptEstimate: Int, contextLength: Int, maxTokens: Int?, promptTokens: Int, completionTokens: Int, reasoningCharacters: Int)
     case providerStreamError(String)
     case insufficientContext(required: Int, available: Int)
     case invalidResponse
@@ -103,7 +103,8 @@ public enum LMStudioError: Error, LocalizedError, Sendable {
         case .insecureBaseURL: return "Use HTTPS for remote model providers; plaintext HTTP is limited to loopback."
         case .http(let status, let message): return "Model provider HTTP \(status): \(message)"
         case .emptyCompletion(let provider, let model, let finishReason, let promptEstimate, let contextLength, let maxTokens, let promptTokens, let completionTokens, let reasoningCharacters):
-            return "\(provider) model \(model) returned no text (finish_reason=\(finishReason ?? "unknown"), prompt_estimate=\(promptEstimate), context_length=\(contextLength), max_tokens=\(maxTokens), prompt_tokens=\(promptTokens), completion_tokens=\(completionTokens), reasoning_characters=\(reasoningCharacters))."
+            let budget = maxTokens.map { "context_length=\(contextLength), max_tokens=\($0)" } ?? "max_tokens=server default"
+            return "\(provider) model \(model) returned no text (finish_reason=\(finishReason ?? "unknown"), prompt_estimate=\(promptEstimate), \(budget), prompt_tokens=\(promptTokens), completion_tokens=\(completionTokens), reasoning_characters=\(reasoningCharacters))."
         case .providerStreamError(let message): return "Model provider stream error: \(message)"
         case .insufficientContext(let required, let available): return "The prompt requires about \(required) tokens, but the context budget is \(available). Reduce the chunk size or increase the context length."
         case .invalidResponse: return "The model provider returned an unreadable response."
@@ -126,13 +127,15 @@ public struct LMStudioModel: Decodable, Identifiable, Sendable {
     public var displayName: String
     public var type: String
     public var loadedInstances: [LoadedModelInstance]
+    public var maxModelLength: Int?
     public var id: String { key }
 
-    public init(key: String, displayName: String, type: String = "llm", loadedInstances: [LoadedModelInstance] = []) {
+    public init(key: String, displayName: String, type: String = "llm", loadedInstances: [LoadedModelInstance] = [], maxModelLength: Int? = nil) {
         self.key = key
         self.displayName = displayName
         self.type = type
         self.loadedInstances = loadedInstances
+        self.maxModelLength = maxModelLength
     }
 
     enum CodingKeys: String, CodingKey {
@@ -190,11 +193,30 @@ public struct LMStudioClient: Sendable {
         case .vllm:
             let response = try await request(path: "models", method: "GET")
             struct ModelList: Decodable {
-                struct Model: Decodable { var id: String }
+                struct Model: Decodable {
+                    var id: String
+                    var maxModelLength: Int?
+
+                    enum CodingKeys: String, CodingKey {
+                        case id
+                        case maxModelLength = "max_model_len"
+                    }
+
+                    init(from decoder: Decoder) throws {
+                        let container = try decoder.container(keyedBy: CodingKeys.self)
+                        id = try container.decode(String.self, forKey: .id)
+                        maxModelLength = try? container.decode(Int.self, forKey: .maxModelLength)
+                    }
+                }
                 var data: [Model]
             }
-            let ids = try JSONDecoder().decode(ModelList.self, from: response.data).data.map(\.id)
-            return Array(Set(ids)).sorted().map { LMStudioModel(key: $0, displayName: $0) }
+            let cards = try JSONDecoder().decode(ModelList.self, from: response.data).data
+            var models: [String: LMStudioModel] = [:]
+            for card in cards where models[card.id]?.maxModelLength == nil {
+                let length = card.maxModelLength.flatMap { $0 > 0 ? $0 : nil }
+                models[card.id] = LMStudioModel(key: card.id, displayName: card.id, maxModelLength: length)
+            }
+            return models.values.sorted { $0.key < $1.key }
         }
     }
 
@@ -215,7 +237,7 @@ public struct LMStudioClient: Sendable {
         model: String,
         prompt: ChatPrompt,
         temperature: Double,
-        maxTokens: Int,
+        maxTokens: Int?,
         contextLength: Int,
         reasoningEffort: String? = nil,
         responseSchema: [String: Any]? = nil,
@@ -223,9 +245,18 @@ public struct LMStudioClient: Sendable {
         onDelta: (@Sendable (String, String) -> Void)? = nil
     ) async throws -> ChatResult {
         let promptEstimate = estimateTokens(prompt.system + "\n" + prompt.user)
-        let available = contextLength - promptEstimate - 256
-        guard available >= 512 else { throw LMStudioError.insufficientContext(required: promptEstimate + 512, available: contextLength) }
-        let boundedTokens = min(maxTokens, available)
+        let boundedTokens: Int?
+        if provider == .vllm && maxTokens == nil {
+            // vLLM knows the token count after applying the model's chat template.
+            boundedTokens = nil
+        } else {
+            let required = promptEstimate + 256 + 512
+            guard contextLength >= required else {
+                throw LMStudioError.insufficientContext(required: required, available: contextLength)
+            }
+            let available = contextLength - promptEstimate - 256
+            boundedTokens = min(maxTokens ?? available, available)
+        }
         var body: [String: Any] = [
             "model": model,
             "messages": [
@@ -233,9 +264,9 @@ public struct LMStudioClient: Sendable {
                 ["role": "user", "content": prompt.user]
             ],
             "temperature": temperature,
-            "max_tokens": boundedTokens,
             "stream": true
         ]
+        if let boundedTokens { body["max_tokens"] = boundedTokens }
         let chatPath: String
         switch provider {
         case .lmStudio:
