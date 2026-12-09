@@ -1048,6 +1048,37 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(Set(glossary.map(\.target)), ["守灯人"])
     }
 
+    func testParallelPlannerFoldsConfirmedNicknameWithoutChangingItsLockedTarget() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport { user in
+            var guide = plannerTestGuide()
+            if user.contains("专名译法暂定") {
+                guide.characters = user.contains("first.txt")
+                    ? [.init(source: "結城遥", target: "结城遥", role: "主角")]
+                    : [.init(source: "はる", target: "阿遥", voice: "习惯使用敬语")]
+            } else if user.contains("窗口 2 · second.txt") {
+                guide.characters = [.init(source: "結城遥", target: "结城遥", aliases: [.init(source: "はる", target: "小遥")])]
+            }
+            return plannerTestJSON(guide)
+        }
+        let settings = AppSettings(provider: .vllm, concurrentRequests: 2, pauseAfterOverview: true)
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+        let sources = [
+            SourceDocument(name: "first.txt", text: "結城遥は来た。"),
+            SourceDocument(name: "second.txt", text: "はる、と呼んだ。"),
+            SourceDocument(name: "third.txt", text: "はるは笑った。")
+        ]
+        let job = try await pipeline.createJob(name: "Alias", sources: sources, series: true, settings: settings)
+        let planned = try await pipeline.run(jobID: job.id, settings: settings)
+        let characters = try XCTUnwrap(planned.guide?.characters)
+        XCTAssertEqual(characters.map(\.source), ["結城遥"])
+        XCTAssertEqual(characters.first?.aliases.map(\.source), ["はる"])
+        XCTAssertEqual(characters.first?.aliases.map(\.target), ["阿遥"])
+        XCTAssertEqual(characters.first?.voice, "习惯使用敬语")
+    }
+
     func testCompactPlannerSynthesisRetainsReadingGuidance() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

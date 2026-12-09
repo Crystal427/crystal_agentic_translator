@@ -493,17 +493,10 @@ public struct TranslationPipeline: Sendable {
                 merged.style = synthesis.style
                 merged.rules = synthesis.rules
             }
-            // Accept cross-window aliases only when the primary name is known and the alias is in the new source.
-            for character in synthesis.characters {
-                guard let index = merged.characters.firstIndex(where: { $0.source == character.source }) else { continue }
-                for alias in character.aliases where !alias.source.isEmpty && !alias.target.isEmpty {
-                    if merged.characters.contains(where: { $0.source == alias.source || $0.aliases.contains(where: { $0.source == alias.source }) }) { continue }
-                    if (start..<end).contains(where: { containsSource(alias.source, in: windows[$0].text) }) {
-                        var resolved = alias
-                        resolved.target = lockedNames[alias.source.lowercased()] ?? alias.target
-                        merged.characters[index].aliases.append(resolved)
-                    }
-                }
+            let earlierLinks = previous?.characters ?? []
+            let newLinks = selected.includesGuidance ? synthesis.characters : []
+            reconcilePlannerAliases(earlierLinks + newLinks, in: &merged, lockedNames: lockedNames) { name in
+                (start..<end).contains { containsSource(name, in: windows[$0].text) }
             }
             lockPlannerNames(in: &merged, to: &lockedNames)
             state.mergedGuide = merged
@@ -520,6 +513,45 @@ public struct TranslationPipeline: Sendable {
             try await store.save(job)
             onEvent(.snapshot(jobID: jobID, role: "主控"))
             start = end
+        }
+    }
+
+    private func reconcilePlannerAliases(_ links: [CharacterEntry], in guide: inout TranslationGuide,
+                                         lockedNames: [String: String], hasSourceEvidence: (String) -> Bool) {
+        for link in links {
+            let primaryName = link.source.lowercased()
+            for var alias in link.aliases {
+                let name = alias.source.lowercased()
+                guard !name.isEmpty, primaryName != name,
+                      let primaryIndex = guide.characters.firstIndex(where: { $0.source.lowercased() == primaryName }),
+                      lockedNames[name] != nil || hasSourceEvidence(alias.source) else { continue }
+                let otherOwner = guide.characters.indices.contains { index in
+                    index != primaryIndex && guide.characters[index].aliases.contains { $0.source.lowercased() == name }
+                }
+                guard !otherOwner else { continue }
+                alias.target = lockedNames[name] ?? alias.target
+                guard !alias.target.isEmpty else { continue }
+
+                var primary = guide.characters[primaryIndex]
+                if !primary.aliases.contains(where: { $0.source.lowercased() == name }) {
+                    primary.aliases.append(alias)
+                }
+                let duplicateIndex = guide.characters.firstIndex { $0.source.lowercased() == name }
+                if let duplicateIndex {
+                    let duplicate = guide.characters[duplicateIndex]
+                    primary.role = mergeDistinctText(primary.role, duplicate.role)
+                    primary.voice = mergeDistinctText(primary.voice, duplicate.voice)
+                    if primary.gender == "未知" { primary.gender = duplicate.gender }
+                    for alternate in duplicate.aliases {
+                        let key = alternate.source.lowercased()
+                        if key != primaryName && !primary.aliases.contains(where: { $0.source.lowercased() == key }) {
+                            primary.aliases.append(alternate)
+                        }
+                    }
+                }
+                guide.characters[primaryIndex] = primary
+                if let duplicateIndex { guide.characters.remove(at: duplicateIndex) }
+            }
         }
     }
 
