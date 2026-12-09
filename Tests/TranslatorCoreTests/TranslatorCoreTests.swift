@@ -582,6 +582,16 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertNotEqual(interrupted.plannerCheckpoint?.configurationDigest, finished.plannerCheckpoint?.configurationDigest)
     }
 
+    func testInitialPlannerPreflightRequiresRoomForPromptsAndOutput() throws {
+        let pipeline = TranslationPipeline(store: JobStore(), client: LMStudioClient(baseURL: "http://127.0.0.1:8000", provider: .vllm))
+        var settings = AppSettings(provider: .vllm, controllerContext: 1_024)
+        XCTAssertThrowsError(try pipeline.validateInitialPlannerContext(settings: settings))
+        settings.controllerContext = 4_096
+        XCTAssertNoThrow(try pipeline.validateInitialPlannerContext(settings: settings))
+        settings.setSystemPrompt(String(repeating: "長", count: 4_000), for: .planner)
+        XCTAssertThrowsError(try pipeline.validateInitialPlannerContext(settings: settings))
+    }
+
     func testPlannerRetriesMalformedStructuredResponse() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

@@ -44,6 +44,12 @@ public struct TranslationPipeline: Sendable {
         self.client = client
     }
 
+    /// Checks whether a fresh planning request can fit before a queued job is removed.
+    public func validateInitialPlannerContext(settings: AppSettings) throws {
+        _ = try plannerWindow(fileIndex: 0, fileName: "", characters: ["あ"], startOffset: 0,
+                              existing: nil, sections: [], windowIndex: 1, settings: settings)
+    }
+
     public func createJob(name: String, sources: [SourceDocument], series: Bool, settings: AppSettings) async throws -> TranslationJob {
         var normalizedSources: [SourceDocument] = []
         var chunks: [TranslationChunk] = []
