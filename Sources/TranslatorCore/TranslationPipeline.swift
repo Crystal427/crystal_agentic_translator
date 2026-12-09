@@ -205,6 +205,7 @@ public struct TranslationPipeline: Sendable {
             settings.controllerReasoning, String(settings.controllerTemperature), settings.targetLanguage,
             settings.genre, settings.extraInstructions
         ]
+        if settings.provider == .vllm { plannerConfiguration.append(client.baseURL) }
         let plannerSystem = settings.systemPrompt(for: .planner)
         if plannerSystem != SystemPromptRole.planner.defaultText { plannerConfiguration.append(plannerSystem) }
         let configurationDigest = digest(plannerConfiguration.joined(separator: "\u{0}"))

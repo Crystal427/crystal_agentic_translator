@@ -556,6 +556,32 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(body["context_length"] as? Int, 8_192)
     }
 
+    func testVLLMPlannerRestartsIncompleteOutlineWhenTheServerChanges() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let settings = AppSettings(provider: .vllm, controllerModel: "shared-id", modelMode: .single, pauseAfterOverview: true)
+        let firstClient = LMStudioClient(baseURL: "https://first.example.test/v1", provider: .vllm,
+                                         transport: MockLMStudioTransport(cancelChatWhenUserContains: "SECOND_CHAPTER_MARKER"))
+        let first = TranslationPipeline(store: store, client: firstClient)
+        let sources = [SourceDocument(name: "1.txt", text: "FIRST_CHAPTER_MARKER"),
+                       SourceDocument(name: "2.txt", text: "SECOND_CHAPTER_MARKER")]
+        let job = try await first.createJob(name: "Chapters", sources: sources, series: true, settings: settings)
+        let interrupted = try await first.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(interrupted.status, .paused)
+        XCTAssertEqual(interrupted.plannerCheckpoint?.nextFileIndex, 1)
+
+        let secondTransport = MockLMStudioTransport()
+        let secondClient = LMStudioClient(baseURL: "https://second.example.test/v1", provider: .vllm, transport: secondTransport)
+        let second = TranslationPipeline(store: store, client: secondClient)
+        let finished = try await second.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(finished.status, .awaitingGuide)
+        XCTAssertEqual(secondTransport.recordedRequests.count, 2)
+        let resumedBody = try XCTUnwrap(secondTransport.recordedRequests.first?.httpBody)
+        XCTAssertTrue(String(decoding: resumedBody, as: UTF8.self).contains("FIRST_CHAPTER_MARKER"))
+        XCTAssertNotEqual(interrupted.plannerCheckpoint?.configurationDigest, finished.plannerCheckpoint?.configurationDigest)
+    }
+
     func testPlannerRetriesMalformedStructuredResponse() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
