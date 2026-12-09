@@ -950,6 +950,16 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(plan.assemble(response).text, "第一章\r\n我昨天和她聊过。第二天是雨天。\r\n\r\n　我望向窗外。")
     }
 
+    func testAlignedSentencesPreserveDashLedSpeakerChanges() {
+        let source = "――それなら僕は\n――もういい。"
+        let plan = AlignedSentencePlan(source: source, language: "日语")
+        XCTAssertEqual(plan.sentences.map(\.source), ["――それなら僕は", "――もういい。"])
+        let response = AlignedSentencePlan.Response(sentences: [
+            .init(id: 1, translation: "——那我"), .init(id: 2, translation: "——够了。")
+        ])
+        XCTAssertEqual(plan.assemble(response).text, "——那我\n——够了。")
+    }
+
     func testSentenceAlignedTranslationRetriesInvalidIDsAndReviewsNumberedPairs() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
