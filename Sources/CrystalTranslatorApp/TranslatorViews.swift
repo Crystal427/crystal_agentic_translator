@@ -133,10 +133,10 @@ struct TranslatorRootView: View {
         } else if let job = model.selectedJob, [.queued, .paused, .failed, .awaitingGuide].contains(job.status) {
             ToolbarItem(placement: .primaryAction) {
                 Button { model.startSelected() } label: {
-                    Label(job.status == .awaitingGuide ? "确认并继续" : "继续翻译", systemImage: "play.fill").labelStyle(.iconOnly)
+                    Label("继续翻译", systemImage: "play.fill").labelStyle(.iconOnly)
                 }
                 .disabled(job.status == .awaitingGuide && job.guide == nil)
-                .help(job.status == .awaitingGuide ? "确认大纲并继续翻译" : "继续翻译")
+                .help("继续翻译")
             }
         }
         if model.hasQueuedJobs && !model.isWorking {
@@ -326,9 +326,6 @@ private struct ChapterDrag: Codable, Transferable {
 
 private struct ProgressDashboard: View {
     @Bindable var model: TranslatorAppModel
-    @State private var translationSelection: Int?
-    @State private var reviewSelection: Int?
-    @State private var plannerSelection: Int?
     private var job: TranslationJob? { model.selectedJob }
 
     var body: some View {
@@ -385,10 +382,7 @@ private struct ProgressDashboard: View {
                             .font(.caption)
                         }
                         .padding(16).cardSurface()
-                        HStack(alignment: .top, spacing: 16) {
-                            controllerPanel
-                            translationPanel
-                        }
+                        ModelOutputPanel(model: model, job: job).id(job.id)
                         HStack(alignment: .top, spacing: 16) {
                             VStack(alignment: .leading, spacing: 8) {
                                 Label("当前步骤", systemImage: "waveform.path").font(.headline)
@@ -456,130 +450,6 @@ private struct ProgressDashboard: View {
         Label(title, systemImage: "square.fill").foregroundStyle(color)
     }
 
-    private func selectedOutput(_ outputs: [ChunkModelOutput], selection: Int?) -> ChunkModelOutput? {
-        outputs.first(where: { $0.id == selection }) ?? outputs.last(where: \.isInProgress) ?? outputs.last
-    }
-
-    private func outputPicker(_ title: String, outputs: [ChunkModelOutput], selection: Binding<Int?>, unit: String = "段", automaticLabel: String = "自动") -> some View {
-        let availableSelection = Binding<Int?> {
-            outputs.contains(where: { $0.id == selection.wrappedValue }) ? selection.wrappedValue : nil
-        } set: { selection.wrappedValue = $0 }
-        return Picker(title, selection: availableSelection) {
-            Text(automaticLabel).tag(nil as Int?)
-            ForEach(outputs.sorted { $0.id < $1.id }) { output in
-                Text("第 \(output.id + 1) \(unit)\(output.isInProgress ? " · 进行中" : "")").tag(Optional(output.id))
-            }
-        }
-        .labelsHidden()
-        .accessibilityLabel(title)
-    }
-
-    private var translationPanel: some View {
-        let outputs = model.chunkOutputs(role: "翻译模型")
-        let output = selectedOutput(outputs, selection: translationSelection)
-        let text = output?.content ?? model.translatorStream
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("翻译模型", systemImage: "character.book.closed").font(.headline).foregroundStyle(.blue)
-                Spacer()
-                if outputs.count > 1 {
-                    outputPicker("翻译片段", outputs: outputs, selection: $translationSelection)
-                }
-            }
-            GeometryReader { geometry in
-                ScrollView(.vertical) {
-                    Text(text.isEmpty ? "等待模型输出…" : text)
-                        .font(.system(.callout, design: .monospaced))
-                        .foregroundStyle(text.isEmpty ? Color.secondary : Color.primary)
-                        .frame(width: max(0, geometry.size.width - 20), alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
-                        .padding(10)
-                }
-                .frame(width: geometry.size.width, height: geometry.size.height)
-            }
-            .frame(minWidth: 0, maxWidth: .infinity)
-            .frame(height: 160)
-            .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
-        }
-        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(15).cardSurface()
-        .onChange(of: model.selectedJobID) { _, _ in translationSelection = nil }
-    }
-
-    private var controllerPanel: some View {
-        let snapshots = job?.agentOutputSnapshots ?? []
-        let drafts = model.chunkOutputs(role: "大纲初读")
-        let reviews = model.chunkOutputs(role: "审校")
-        let liveDraft = job?.guide == nil && !model.controllerOutputInProgress ? drafts.last(where: \.isInProgress) : nil
-        let draft = drafts.first(where: { $0.id == plannerSelection }) ?? liveDraft
-        let review = model.controllerOutputInProgress && reviewSelection == nil ? nil : selectedOutput(reviews, selection: reviewSelection)
-        let output = draft ?? review
-        let reasoning = output?.reasoning ?? model.controllerReasoning
-        let content = output?.content ?? model.controllerOutput
-        let isInProgress = output?.isInProgress ?? model.controllerOutputInProgress
-        let selectedSnapshot = output?.snapshot
-        let hasSnapshot = output == nil ? !snapshots.isEmpty : selectedSnapshot != nil
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Label("主控 Agent", systemImage: "brain.head.profile").font(.headline).foregroundStyle(.purple)
-                Spacer()
-                if !drafts.isEmpty {
-                    outputPicker("大纲初读窗口", outputs: drafts, selection: $plannerSelection, unit: "个窗口", automaticLabel: "大纲初读")
-                }
-                if reviews.count > 1 || (!reviews.isEmpty && !drafts.isEmpty) {
-                    outputPicker("审校片段", outputs: reviews, selection: $reviewSelection, automaticLabel: "审校片段")
-                }
-            }
-            GeometryReader { geometry in
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        if content.isEmpty && reasoning.isEmpty && selectedSnapshot == nil && (output != nil || snapshots.isEmpty) {
-                            Text(output?.isInProgress == false ? (draft != nil ? "此窗口没有模型初读输出" : "此片段没有模型审校输出") : "等待模型输出…")
-                                .foregroundStyle(.secondary)
-                        }
-                        if !reasoning.isEmpty {
-                            DisclosureGroup("查看思考过程") {
-                                Text(reasoning).font(.system(.caption, design: .monospaced)).italic().foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        if !content.isEmpty && (isInProgress || !hasSnapshot) {
-                            DisclosureGroup(isInProgress ? "实时模型输出" : "模型原始输出") {
-                                Text(content).font(.system(.caption, design: .monospaced))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .fixedSize(horizontal: false, vertical: true)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        if let selectedSnapshot { AgentSnapshotView(snapshot: selectedSnapshot) }
-                        ForEach(snapshots.filter { output == nil || (draft == nil && $0.role != "reviewer") }) { snapshot in
-                            AgentSnapshotView(snapshot: snapshot)
-                        }
-                    }
-                    .frame(width: max(0, geometry.size.width - 20), alignment: .leading)
-                    .padding(10)
-                }
-                .frame(width: geometry.size.width, height: geometry.size.height)
-            }
-            .frame(minWidth: 0, maxWidth: .infinity)
-            .frame(height: 160)
-            .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
-        }
-        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(15).cardSurface()
-        .onChange(of: model.selectedJobID) { _, _ in
-            plannerSelection = nil
-            reviewSelection = nil
-        }
-        .onChange(of: plannerSelection) { _, selection in
-            if selection != nil { reviewSelection = nil }
-        }
-        .onChange(of: reviewSelection) { _, selection in
-            if selection != nil { plannerSelection = nil }
-        }
-    }
-
     private func duration(_ seconds: TimeInterval) -> String {
         guard seconds.isFinite, seconds > 0 else { return "0 秒" }
         let value = Int(seconds)
@@ -599,7 +469,165 @@ private struct ProgressDashboard: View {
     }
 }
 
-private struct AgentSnapshotView: View {
+private struct ModelOutputPanel: View {
+    private enum Stage: String, CaseIterable {
+        case follow = "跟随进度"
+        case outline = "大纲与预读"
+        case initialRead = "大纲初读"
+        case translation = "翻译"
+        case review = "审校"
+
+        var streamRole: String? {
+            switch self {
+            case .initialRead: "大纲初读"
+            case .translation: "翻译模型"
+            case .review: "审校"
+            case .follow, .outline: nil
+            }
+        }
+    }
+
+    var model: TranslatorAppModel
+    var job: TranslationJob
+    @State private var stage: Stage = .follow
+    @State private var index: Int?
+
+    private var displayedStage: Stage {
+        if stage != .follow { return stage }
+        if job.status == .completed { return .translation }
+        switch model.latestOutputRole {
+        case "大纲初读": return .initialRead
+        case "翻译模型": return .translation
+        case "审校": return .review
+        default: return job.guide != nil && model.latestOutputRole == nil ? .translation : .outline
+        }
+    }
+
+    var body: some View {
+        let current = displayedStage
+        let outputs = current.streamRole.map { model.chunkOutputs(role: $0) } ?? []
+        let selected = outputs.first(where: { $0.id == index }) ?? outputs.last(where: \.isInProgress) ?? outputs.last
+        let isLive = selected?.isInProgress ?? (current == .outline && model.isJobActive(job.id) && model.controllerOutputInProgress)
+        let thought = selected?.reasoning ?? (current == .outline ? model.controllerReasoning : "")
+        let snapshots = resultSnapshots(for: current, selected: selected, isLive: isLive)
+        let content = resultText(for: current, selected: selected, isLive: isLive, hasSnapshots: !snapshots.isEmpty)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            Label("模型输出", systemImage: "text.bubble").font(.headline)
+            Picker("输出阶段", selection: $stage) {
+                ForEach(Stage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityLabel("输出阶段")
+            .onChange(of: stage) { _, _ in index = nil }
+
+            HStack {
+                if stage == .follow { Text(current.rawValue).font(.subheadline.weight(.medium)) }
+                if !outputs.isEmpty, stage != .follow {
+                    let selection = Binding<Int?> {
+                        outputs.contains(where: { $0.id == index }) ? index : nil
+                    } set: { index = $0 }
+                    let unit = current == .initialRead ? "个窗口" : "段"
+                    Picker(current.rawValue, selection: selection) {
+                        Text("自动").tag(nil as Int?)
+                        ForEach(outputs.sorted { $0.id < $1.id }) { output in
+                            Text("第 \(output.id + 1) \(unit)\(output.isInProgress ? " · 进行中" : "")").tag(Optional(output.id))
+                        }
+                    }
+                    .labelsHidden()
+                    .accessibilityLabel(current == .initialRead ? "大纲初读窗口" : "\(current.rawValue)片段")
+                    .fixedSize()
+                }
+                if isLive {
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                    Text("输出中").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+
+            if !thought.isEmpty {
+                Text("最近思考").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Text(thought.components(separatedBy: .newlines).suffix(3).joined(separator: "\n"))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if content.isEmpty && snapshots.isEmpty {
+                        Text(isLive ? "等待正文输出…" : "暂无此阶段的模型输出")
+                            .foregroundStyle(.secondary)
+                    }
+                    if !content.isEmpty {
+                        if current == .translation {
+                            TranslationOutputText(text: content).equatable()
+                        } else {
+                            Text(content).font(.caption.monospaced()).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    ForEach(snapshots) { snapshot in AgentSnapshotView(snapshot: snapshot).equatable() }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+            }
+            .frame(height: 220)
+            .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .padding(15).cardSurface()
+    }
+
+    private func resultText(for stage: Stage, selected: ChunkModelOutput?, isLive: Bool, hasSnapshots: Bool) -> String {
+        switch stage {
+        case .translation:
+            if !isLive {
+                let chunk = selected.flatMap { output in job.chunks.first(where: { $0.index == output.id }) }
+                    ?? job.chunks.last(where: { !$0.currentTranslation.isEmpty })
+                if let chunk, !chunk.currentTranslation.isEmpty { return chunk.currentTranslation }
+            }
+            return selected?.content ?? ""
+        case .outline:
+            return hasSnapshots ? "" : model.controllerOutput
+        case .initialRead, .review:
+            return selected?.snapshot == nil ? (selected?.content ?? "") : ""
+        case .follow:
+            return ""
+        }
+    }
+
+    private func resultSnapshots(for stage: Stage, selected: ChunkModelOutput?, isLive: Bool) -> [AgentOutputSnapshot] {
+        switch stage {
+        case .outline: return isLive ? [] : (job.agentOutputSnapshots ?? []).filter { $0.role == "planner" || $0.role == "scout" }
+        case .review:
+            if let selected { return selected.snapshot.map { [$0] } ?? [] }
+            return (job.agentOutputSnapshots ?? []).filter { $0.role == "reviewer" }
+        case .initialRead: return selected?.snapshot.map { [$0] } ?? []
+        case .follow, .translation: return []
+        }
+    }
+}
+
+private struct TranslationOutputText: View, Equatable {
+    let text: String
+
+    var body: some View {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        ForEach(lines.indices, id: \.self) { index in
+            Text(lines[index].isEmpty ? " " : String(lines[index]))
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+private struct AgentSnapshotView: View, Equatable {
     var snapshot: AgentOutputSnapshot
 
     private var title: String {
@@ -677,7 +705,7 @@ private struct SnapshotStructuredView: View {
             )
         case .object(let fields):
             return AnyView(
-                VStack(alignment: .leading, spacing: 6) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     if !label.isEmpty { Text(localizedLabel(label)).font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
                     ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
                         render(field.1, label: field.0, depth: depth + 1)
@@ -689,7 +717,7 @@ private struct SnapshotStructuredView: View {
             )
         case .array(let values):
             return AnyView(
-                VStack(alignment: .leading, spacing: 5) {
+                LazyVStack(alignment: .leading, spacing: 5) {
                     if !label.isEmpty { Text(localizedLabel(label)).font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
                     ForEach(Array(values.enumerated()), id: \.offset) { index, item in
                         render(item, label: "第\(index + 1)项", depth: depth + 1)
@@ -1422,22 +1450,28 @@ struct SettingsView: View {
                     if model.settings.modelMode == .dual {
                         Picker("模型调度", selection: $model.settings.modelStrategy) { Text("交换模型（节省内存）").tag(ModelStrategy.swap); Text("两个模型常驻").tag(ModelStrategy.keep) }
                     }
-                    Picker("主控思考强度", selection: $model.settings.controllerReasoning) { ForEach(["low", "medium", "high"], id: \.self) { Text($0).tag($0) } }
                 }
-                planningReasoningPicker("大纲初读思考强度", selection: $model.settings.plannerReadReasoning)
-                planningReasoningPicker("大纲合并思考强度", selection: $model.settings.plannerMergeReasoning)
+                reasoningPicker(model.settings.modelMode == .single || model.settings.provider == .glmCodingPlan ? "共用模型思考强度" : "主控模型思考强度",
+                                selection: $model.settings.controllerModelReasoning)
+                if model.settings.effectiveTranslatorModel != model.settings.effectiveControllerModel {
+                    reasoningPicker("翻译模型思考强度", selection: $model.settings.translatorModelReasoning)
+                }
+                reasoningPicker("大纲初读思考强度", selection: $model.settings.plannerReadReasoning, planningOverride: true)
+                reasoningPicker("大纲合并思考强度", selection: $model.settings.plannerMergeReasoning, planningOverride: true)
+                Text("思考设置随当前配置中的服务和模型 ID 保存。")
+                    .font(.caption).foregroundStyle(.secondary)
                 switch model.settings.provider {
                 case .lmStudio:
-                    Text("默认沿用主控思考强度。可用档位取决于模型。")
+                    Text("可用档位取决于模型。")
                         .font(.caption).foregroundStyle(.secondary)
                 case .glmCodingPlan:
                     Text("GLM 提供开启和关闭思考两档。")
                         .font(.caption).foregroundStyle(.secondary)
                 case .vllm:
                     planningBudgetField("初读思考预算（tokens）", value: $model.settings.plannerReadThinkingTokens)
-                        .disabled(model.settings.plannerReadReasoning == .off)
+                        .disabled(model.settings.effectivePlannerReadReasoning == .off)
                     planningBudgetField("合并思考预算（tokens）", value: $model.settings.plannerMergeThinkingTokens)
-                        .disabled(model.settings.plannerMergeReasoning == .off)
+                        .disabled(model.settings.effectivePlannerMergeReasoning == .off)
                     Text("档位取决于模型聊天模板。思考预算填 0 时沿用服务端设置，正值需要服务端配置思考预算。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -1486,7 +1520,6 @@ struct SettingsView: View {
                 LabeledContent("单片段概述上限") {
                     Stepper("\(model.settings.summaryMaxCharacters.formatted()) 字", value: $model.settings.summaryMaxCharacters, in: 40...2_000, step: 20)
                 }
-                Toggle("大纲生成后暂停，等待确认", isOn: $model.settings.pauseAfterOverview)
                 TextField("源语言（auto 自动识别）", text: $model.settings.sourceLanguage)
                 TextField("目标语言", text: $model.settings.targetLanguage)
                 TextField("体裁", text: $model.settings.genre)
@@ -1565,15 +1598,16 @@ struct SettingsView: View {
         }
     }
 
-    private func planningReasoningPicker(_ title: String, selection: Binding<PlannerReasoning>) -> some View {
+    private func reasoningPicker(_ title: String, selection: Binding<PlannerReasoning>, planningOverride: Bool = false) -> some View {
         let provider = model.settings.provider
         let supportedSelection = Binding {
             selection.wrappedValue.supported(by: provider)
         } set: { selection.wrappedValue = $0 }
         return Picker(title, selection: supportedSelection) {
-            ForEach(PlannerReasoning.options(for: provider), id: \.self) { effort in
+            ForEach(PlannerReasoning.options(for: provider).filter { planningOverride || $0 != .on }, id: \.self) { effort in
                 switch effort {
-                case .standard: Text(provider == .glmCodingPlan ? "开启" : "默认").tag(effort)
+                case .standard: Text(planningOverride ? "沿用模型" : (provider == .glmCodingPlan ? "开启" : "默认")).tag(effort)
+                case .on: Text("开启").tag(effort)
                 case .off: Text("关闭").tag(effort)
                 case .low: Text("低").tag(effort)
                 case .medium: Text("中").tag(effort)

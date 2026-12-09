@@ -231,8 +231,8 @@ public struct TranslationPipeline: Sendable {
         if settings.provider == .vllm { plannerConfiguration.append(client.baseURL) }
         let plannerSystem = settings.systemPrompt(for: .planner)
         if plannerSystem != SystemPromptRole.planner.defaultText { plannerConfiguration.append(plannerSystem) }
-        let readEffort = settings.plannerReadReasoning.supported(by: settings.provider)
-        let mergeEffort = settings.plannerMergeReasoning.supported(by: settings.provider)
+        let readEffort = settings.effectivePlannerReadReasoning
+        let mergeEffort = settings.effectivePlannerMergeReasoning
         if readEffort != .standard || mergeEffort != .standard {
             plannerConfiguration += [readEffort.rawValue, mergeEffort.rawValue]
         }
@@ -316,7 +316,7 @@ public struct TranslationPipeline: Sendable {
                     maxTokens: window.outputReservation,
                     contextLength: settings.controllerContext,
                     reasoningEffort: settings.controllerReasoning,
-                    plannerReasoning: settings.plannerReadReasoning,
+                    plannerReasoning: settings.effectivePlannerReadReasoning,
                     thinkingTokenBudget: settings.plannerReadThinkingTokens,
                     schema: Schemas.guide,
                     jobID: job.id,
@@ -406,7 +406,7 @@ public struct TranslationPipeline: Sendable {
                         TranslationGuide.self, prompt: prompt, model: settings.effectiveControllerModel,
                         temperature: settings.controllerTemperature, maxTokens: window.outputReservation,
                         contextLength: settings.controllerContext, reasoningEffort: settings.controllerReasoning,
-                        plannerReasoning: settings.plannerReadReasoning, thinkingTokenBudget: settings.plannerReadThinkingTokens,
+                        plannerReasoning: settings.effectivePlannerReadReasoning, thinkingTokenBudget: settings.plannerReadThinkingTokens,
                         schema: Schemas.guide, jobID: jobID,
                         role: role, chunkIndex: index, validate: Self.plannerValidationError, onEvent: onEvent
                     )
@@ -470,7 +470,7 @@ public struct TranslationPipeline: Sendable {
                 TranslationGuide.self, prompt: selected.prompt, model: settings.effectiveControllerModel,
                 temperature: settings.controllerTemperature, maxTokens: reservation,
                 contextLength: settings.controllerContext, reasoningEffort: settings.controllerReasoning,
-                plannerReasoning: settings.plannerMergeReasoning, thinkingTokenBudget: settings.plannerMergeThinkingTokens,
+                plannerReasoning: settings.effectivePlannerMergeReasoning, thinkingTokenBudget: settings.plannerMergeThinkingTokens,
                 schema: Schemas.guide, jobID: jobID,
                 role: "主控", validate: Self.plannerValidationError, onEvent: onEvent
             )
@@ -681,6 +681,7 @@ public struct TranslationPipeline: Sendable {
                 maxTokens: 3_000 + settings.memoryMaxCharacters * 2,
                 contextLength: settings.controllerContext,
                 reasoningEffort: settings.controllerReasoning,
+                plannerReasoning: settings.controllerModelReasoning,
                 schema: Schemas.scout(summaryLimit: settings.summaryMaxCharacters, memoryLimit: settings.memoryMaxCharacters),
                 jobID: job.id,
                 role: "预读",
@@ -798,14 +799,15 @@ public struct TranslationPipeline: Sendable {
         }
         let prompt = PromptBuilder.translator(chunk: chunk, previousTranslation: previous, guide: guide,
                                               settings: settings, revisionInstructions: revisions)
-        let response = try await client.chat(
+        let response = try await requestText(
             model: settings.effectiveTranslatorModel,
             prompt: prompt,
             temperature: temperature,
             maxTokens: settings.provider == .vllm ? nil : TranslationOutputBudget.maxTokens(source: chunk.source, provider: settings.provider),
             contextLength: settings.effectiveTranslatorContext,
             reasoningEffort: "none",
-            onDelta: streamHandler(jobID: jobID, role: role, chunkIndex: chunk.index, onEvent: onEvent)
+            modelReasoning: settings.translatorModelReasoning,
+            jobID: jobID, role: role, chunkIndex: chunk.index, onEvent: onEvent
         )
         let attempt = TranslationAttempt(translation: response.content.trimmingCharacters(in: .whitespacesAndNewlines),
                                          temperature: temperature, finishReason: response.finishReason)
@@ -897,6 +899,7 @@ public struct TranslationPipeline: Sendable {
                 maxTokens: 5_000,
                 contextLength: settings.controllerContext,
                 reasoningEffort: settings.controllerReasoning,
+                plannerReasoning: settings.controllerModelReasoning,
                 schema: Schemas.reviewer,
                 jobID: jobID,
                 role: role,
@@ -955,14 +958,15 @@ public struct TranslationPipeline: Sendable {
         let prompt = PromptBuilder.memoryCompression(memory, limit: settings.memoryMaxCharacters, settings: settings)
         let response: ChatResult
         do {
-            response = try await client.chat(
+            response = try await requestText(
                 model: settings.effectiveControllerModel,
                 prompt: prompt,
                 temperature: settings.controllerTemperature,
                 maxTokens: settings.provider == .vllm ? nil : settings.memoryMaxCharacters * 2,
                 contextLength: settings.controllerContext,
                 reasoningEffort: settings.controllerReasoning,
-                onDelta: streamHandler(jobID: jobID, role: "主控", onEvent: onEvent)
+                modelReasoning: settings.controllerModelReasoning,
+                jobID: jobID, role: "主控", onEvent: onEvent
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -1002,14 +1006,15 @@ public struct TranslationPipeline: Sendable {
             part.previousTail = index == 0 ? chunk.previousTail : String(parts[index - 1].source.suffix(settings.contextCharacters))
             part.nextHead = index + 1 == parts.count ? chunk.nextHead : String(parts[index + 1].source.prefix(settings.contextCharacters))
             let prompt = PromptBuilder.translator(chunk: part, previousTranslation: previousTranslation, guide: guide, settings: settings, revisionInstructions: revisionInstructions)
-            let response = try await client.chat(
+            let response = try await requestText(
                 model: settings.effectiveTranslatorModel,
                 prompt: prompt,
                 temperature: 0.3,
                 maxTokens: settings.provider == .vllm ? nil : TranslationOutputBudget.maxTokens(source: part.source, provider: settings.provider),
                 contextLength: settings.effectiveTranslatorContext,
                 reasoningEffort: "none",
-                onDelta: streamHandler(jobID: jobID, role: "翻译模型", chunkIndex: chunk.index, onEvent: onEvent)
+                modelReasoning: settings.translatorModelReasoning,
+                jobID: jobID, role: "翻译模型", chunkIndex: chunk.index, onEvent: onEvent
             )
             translatedParts.append(response.content)
             promptTokens += response.promptTokens
@@ -1177,6 +1182,66 @@ public struct TranslationPipeline: Sendable {
         return nil
     }
 
+    private func requestText(
+        model: String, prompt: ChatPrompt, temperature: Double, maxTokens: Int?, contextLength: Int,
+        reasoningEffort: String, modelReasoning: PlannerReasoning = .standard,
+        jobID: UUID, role: String, chunkIndex: Int? = nil, onEvent: @escaping @Sendable (PipelineEvent) -> Void
+    ) async throws -> ChatResult {
+        var effort = modelReasoning
+        var retryTokens = (prompt: 0, completion: 0)
+        for attempt in 0..<3 {
+            do {
+                var result = try await client.chat(
+                    model: model, prompt: prompt, temperature: temperature, maxTokens: maxTokens,
+                    contextLength: contextLength, reasoningEffort: reasoningEffort, plannerReasoning: effort,
+                    streamPreview: true,
+                    onDelta: streamHandler(jobID: jobID, role: role, chunkIndex: chunkIndex, onEvent: onEvent)
+                )
+                result.promptTokens += retryTokens.prompt
+                result.completionTokens += retryTokens.completion
+                return result
+            } catch {
+                try Task.checkCancellation()
+                guard attempt < 2, client.provider == .vllm, isRecoverableGenerationError(error) else { throw error }
+                if case LMStudioError.emptyCompletion(_, _, let finish, _, _, _, let prompt, let completion, _) = error {
+                    retryTokens.prompt += prompt
+                    retryTokens.completion += completion
+                    if finish == "length" { effort = .off }
+                }
+                try await prepareGenerationRetry(attempt, error: error, jobID: jobID, role: role, chunkIndex: chunkIndex, onEvent: onEvent)
+            }
+        }
+        throw LMStudioError.invalidResponse
+    }
+
+    private func isRecoverableGenerationError(_ error: Error) -> Bool {
+        switch error {
+        case LMStudioError.emptyCompletion, LMStudioError.invalidResponse:
+            return true
+        case LMStudioError.http(let status, _):
+            return status == 408 || status == 429 || (500...599).contains(status)
+        case let error as URLError:
+            return [.timedOut, .networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(error.code)
+        default:
+            return false
+        }
+    }
+
+    private func prepareGenerationRetry(
+        _ attempt: Int, error: Error, jobID: UUID, role: String, chunkIndex: Int?,
+        onEvent: @escaping @Sendable (PipelineEvent) -> Void
+    ) async throws {
+        let message = "\(role)请求失败，自动重试 \(attempt + 1)/2：\(WorkspaceDiaryStore.redact(error.localizedDescription))"
+        onEvent(.log(jobID: jobID, message: message))
+        switch error {
+        case is URLError, LMStudioError.http:
+            try await Task.sleep(for: .seconds(attempt + 1))
+        default:
+            break
+        }
+        onEvent(.streamReset(jobID: jobID, role: role, chunkIndex: chunkIndex))
+    }
+
     private func requestJSON<T: Codable>(
         _ type: T.Type,
         prompt: ChatPrompt,
@@ -1197,6 +1262,7 @@ public struct TranslationPipeline: Sendable {
         var retryPrompt = prompt
         var promptTokens = 0
         var completionTokens = 0
+        var effort = plannerReasoning
         var lastError: Error = LMStudioError.invalidResponse
         for attempt in 0..<3 {
             do {
@@ -1207,9 +1273,10 @@ public struct TranslationPipeline: Sendable {
                     maxTokens: client.provider == .vllm ? nil : maxTokens,
                     contextLength: contextLength,
                     reasoningEffort: reasoningEffort,
-                    plannerReasoning: plannerReasoning,
+                    plannerReasoning: effort,
                     thinkingTokenBudget: thinkingTokenBudget,
                     responseSchema: schema,
+                    streamPreview: true,
                     onDelta: streamHandler(jobID: jobID, role: role, chunkIndex: chunkIndex, onEvent: onEvent)
                 )
                 promptTokens += response.promptTokens
@@ -1220,6 +1287,7 @@ public struct TranslationPipeline: Sendable {
                         lastError = LMStudioError.invalidResponse
                         if attempt < 2 {
                             retryPrompt.user += "\n上一次 JSON 虽然语法可解析，但内容不符合规划要求：\(validationError)请修正后重新输出完整 JSON。"
+                            onEvent(.streamReset(jobID: jobID, role: role, chunkIndex: chunkIndex))
                         }
                         continue
                     }
@@ -1231,17 +1299,30 @@ public struct TranslationPipeline: Sendable {
                     lastError = error
                     if attempt < 2 {
                         retryPrompt.user += "\n上一次响应不是符合结构的 JSON，请严格按 JSON Schema 重新输出，不要使用 Markdown 代码块。"
+                        if client.provider == .vllm && response.finishReason == "length" { effort = .off }
+                        onEvent(.streamReset(jobID: jobID, role: role, chunkIndex: chunkIndex))
                     }
                 }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
                 if Task.isCancelled { throw CancellationError() }
-                if case LMStudioError.http(let status, _) = error, status == 401 || status == 403 { throw error }
-                if case LMStudioError.emptyCompletion = error { throw error }
-                if case LMStudioError.providerStreamError = error { throw error }
+                if client.provider == .vllm {
+                    guard isRecoverableGenerationError(error) else { throw error }
+                } else {
+                    if case LMStudioError.http(let status, _) = error, status == 401 || status == 403 { throw error }
+                    if case LMStudioError.emptyCompletion = error { throw error }
+                    if case LMStudioError.providerStreamError = error { throw error }
+                }
+                if case LMStudioError.emptyCompletion(_, _, let finish, _, _, _, let usedPrompt, let usedCompletion, _) = error {
+                    promptTokens += usedPrompt
+                    completionTokens += usedCompletion
+                    if finish == "length" { effort = .off }
+                }
                 lastError = error
-                if attempt < 2 { retryPrompt.user += "\n请重试上一个任务并只输出要求的结果。" }
+                if attempt < 2 {
+                    try await prepareGenerationRetry(attempt, error: error, jobID: jobID, role: role, chunkIndex: chunkIndex, onEvent: onEvent)
+                }
             }
         }
         throw lastError

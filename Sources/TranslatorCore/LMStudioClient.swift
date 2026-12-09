@@ -250,6 +250,7 @@ public struct LMStudioClient: Sendable {
         thinkingTokenBudget: Int = 0,
         responseSchema: [String: Any]? = nil,
         allowEmptyContent: Bool = false,
+        streamPreview: Bool = false,
         onDelta: (@Sendable (String, String) -> Void)? = nil
     ) async throws -> ChatResult {
         let promptEstimate = estimateTokens(prompt.system + "\n" + prompt.user)
@@ -293,14 +294,40 @@ public struct LMStudioClient: Sendable {
             chatPath = "chat/completions"
         case .vllm:
             body["stream_options"] = ["include_usage": true]
-            if planningEffort != .standard { body["reasoning_effort"] = planningEffort == .off ? "none" : planningEffort.rawValue }
-            if planningEffort != .off && thinkingTokenBudget > 0 { body["thinking_token_budget"] = thinkingTokenBudget }
+            if planningEffort == .off {
+                body["reasoning_effort"] = "none"
+                body["chat_template_kwargs"] = ["enable_thinking": false]
+            } else {
+                if planningEffort != .standard { body["reasoning_effort"] = planningEffort.rawValue }
+                if thinkingTokenBudget > 0 { body["thinking_token_budget"] = thinkingTokenBudget }
+            }
             if let responseSchema { body["response_format"] = ["type": "json_schema", "json_schema": responseSchema] }
             chatPath = "chat/completions"
         }
         let request = try makeRequest(path: chatPath, method: "POST", body: body)
         var content = ""
         var reasoning = ""
+        var reasoningCharacters = 0
+        let clock = ContinuousClock()
+        var nextPreview = clock.now
+        var pendingContent = ""
+        var pendingReasoning = ""
+        func flushPreview() {
+            if !pendingReasoning.isEmpty {
+                onDelta?("reasoning", String(pendingReasoning.suffix(StreamPreviewLimits.reasoning)))
+                pendingReasoning = ""
+            }
+            if !pendingContent.isEmpty {
+                onDelta?("content", String(pendingContent.suffix(StreamPreviewLimits.content)))
+                pendingContent = ""
+            }
+            nextPreview = clock.now + .milliseconds(125)
+        }
+        func accumulate(_ delta: String, in buffer: inout String, limit: Int) {
+            buffer += delta
+            if buffer.utf8.count > limit * 8 { buffer = String(buffer.suffix(limit)) }
+        }
+        defer { if streamPreview { flushPreview() } }
         var finishReason: String?
         var promptTokens = 0
         var completionTokens = 0
@@ -334,19 +361,31 @@ public struct LMStudioClient: Sendable {
             guard let delta = choice["delta"] as? [String: Any] else { continue }
             receivedChoice = true
             if let value = delta["content"] as? String, !value.isEmpty {
+                let beginning = content.isEmpty
                 content += value
-                onDelta?("content", value)
+                if streamPreview {
+                    accumulate(value, in: &pendingContent, limit: StreamPreviewLimits.content)
+                    if beginning { flushPreview() }
+                } else {
+                    onDelta?("content", value)
+                }
             }
             let thinking = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String)
             if let thinking, !thinking.isEmpty {
-                reasoning += thinking
-                onDelta?("reasoning", thinking)
+                if streamPreview {
+                    reasoningCharacters += thinking.count
+                    accumulate(thinking, in: &pendingReasoning, limit: StreamPreviewLimits.reasoning)
+                } else {
+                    reasoning += thinking
+                    onDelta?("reasoning", thinking)
+                }
             }
+            if streamPreview && clock.now >= nextPreview { flushPreview() }
         }
         try Task.checkCancellation()
         if content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let hasValidProbeResult = allowEmptyContent && receivedChoice && finishReason != nil
-                && (!reasoning.isEmpty || promptTokens > 0 || completionTokens > 0)
+                && (!reasoning.isEmpty || reasoningCharacters > 0 || promptTokens > 0 || completionTokens > 0)
             if hasValidProbeResult {
                 return ChatResult(content: content, reasoning: reasoning, finishReason: finishReason, promptTokens: promptTokens, completionTokens: completionTokens)
             }
@@ -359,7 +398,7 @@ public struct LMStudioClient: Sendable {
                 maxTokens: boundedTokens,
                 promptTokens: promptTokens,
                 completionTokens: completionTokens,
-                reasoningCharacters: reasoning.count
+                reasoningCharacters: streamPreview ? reasoningCharacters : reasoning.count
             )
         }
         return ChatResult(content: content, reasoning: reasoning, finishReason: finishReason, promptTokens: promptTokens, completionTokens: completionTokens)

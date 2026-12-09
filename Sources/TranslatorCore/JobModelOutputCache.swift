@@ -1,5 +1,14 @@
 import Foundation
 
+enum StreamPreviewLimits {
+    static let reasoning = 480
+    static let content = 4_096
+}
+
+func appendPreview(_ text: String, to preview: inout String, limit: Int) {
+    preview = String((preview + text.suffix(limit)).suffix(limit))
+}
+
 public struct JobModelOutput: Equatable, Sendable {
     public var activity: String
     public var controllerReasoning: String
@@ -27,6 +36,7 @@ public struct ChunkModelOutput: Equatable, Identifiable, Sendable {
 public struct JobModelOutputCache: Sendable {
     private var outputs: [UUID: JobModelOutput] = [:]
     private var chunkOutputsByJob: [UUID: [String: [ChunkModelOutput]]] = [:]
+    private var latestRoles: [UUID: String] = [:]
 
     public init() {}
 
@@ -43,6 +53,10 @@ public struct JobModelOutputCache: Sendable {
         return activity.isEmpty ? fallback : activity
     }
 
+    public func latestRole(for jobID: UUID?) -> String? {
+        jobID.flatMap { latestRoles[$0] }
+    }
+
     public mutating func setActivity(jobID: UUID, text: String) {
         var output = outputs[jobID] ?? JobModelOutput()
         output.activity = text
@@ -50,6 +64,7 @@ public struct JobModelOutputCache: Sendable {
     }
 
     public mutating func begin(jobID: UUID, role: String, chunkIndex: Int? = nil) {
+        latestRoles[jobID] = role
         if let chunkIndex {
             var recent = chunkOutputs(for: jobID, role: role)
             recent.removeAll { $0.id == chunkIndex }
@@ -75,22 +90,24 @@ public struct JobModelOutputCache: Sendable {
     public mutating func append(jobID: UUID, role: String, kind: String, text: String, chunkIndex: Int? = nil) {
         if let chunkIndex {
             guard let index = chunkOutputsByJob[jobID]?[role]?.firstIndex(where: { $0.id == chunkIndex }) else { return }
+            guard var output = chunkOutputsByJob[jobID]?[role]?[index] else { return }
             if kind == "reasoning" {
-                chunkOutputsByJob[jobID]?[role]?[index].reasoning += text
+                appendPreview(text, to: &output.reasoning, limit: StreamPreviewLimits.reasoning)
             } else {
-                chunkOutputsByJob[jobID]?[role]?[index].content += text
+                appendPreview(text, to: &output.content, limit: StreamPreviewLimits.content)
             }
+            chunkOutputsByJob[jobID]?[role]?[index] = output
             return
         }
         var output = outputs[jobID] ?? JobModelOutput()
         if isController(role) {
             if kind == "reasoning" {
-                output.controllerReasoning += text
+                appendPreview(text, to: &output.controllerReasoning, limit: StreamPreviewLimits.reasoning)
             } else {
-                output.controllerOutput += text
+                appendPreview(text, to: &output.controllerOutput, limit: StreamPreviewLimits.content)
             }
         } else {
-            output.translator += text
+            appendPreview(text, to: &output.translator, limit: StreamPreviewLimits.content)
         }
         outputs[jobID] = output
     }
@@ -114,6 +131,7 @@ public struct JobModelOutputCache: Sendable {
     public mutating func remove(jobID: UUID) {
         outputs.removeValue(forKey: jobID)
         chunkOutputsByJob.removeValue(forKey: jobID)
+        latestRoles.removeValue(forKey: jobID)
     }
 
     private func isController(_ role: String) -> Bool {

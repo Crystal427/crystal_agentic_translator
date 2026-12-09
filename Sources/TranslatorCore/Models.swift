@@ -11,11 +11,35 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var translatorModel: String
     public var modelMode: ModelMode
     public var controllerContext: Int
-    public var controllerReasoning: String
-    public var plannerReadReasoning: PlannerReasoning
-    public var plannerMergeReasoning: PlannerReasoning
-    public var plannerReadThinkingTokens: Int
-    public var plannerMergeThinkingTokens: Int
+    private var reasoningByModel: [String: ModelReasoningSettings] = [:]
+    public var controllerReasoning: String {
+        get { controllerReasoningSettings.legacyControllerEffort }
+        set { controllerReasoningSettings.legacyControllerEffort = newValue }
+    }
+    public var controllerModelReasoning: PlannerReasoning {
+        get { controllerReasoningSettings.effort }
+        set { controllerReasoningSettings.effort = newValue }
+    }
+    public var translatorModelReasoning: PlannerReasoning {
+        get { reasoningByModel[reasoningKey(effectiveTranslatorModel), default: .init()].effort }
+        set { reasoningByModel[reasoningKey(effectiveTranslatorModel), default: .init()].effort = newValue }
+    }
+    public var plannerReadReasoning: PlannerReasoning {
+        get { controllerReasoningSettings.plannerRead }
+        set { controllerReasoningSettings.plannerRead = newValue }
+    }
+    public var plannerMergeReasoning: PlannerReasoning {
+        get { controllerReasoningSettings.plannerMerge }
+        set { controllerReasoningSettings.plannerMerge = newValue }
+    }
+    public var plannerReadThinkingTokens: Int {
+        get { controllerReasoningSettings.readBudget }
+        set { controllerReasoningSettings.readBudget = max(0, newValue) }
+    }
+    public var plannerMergeThinkingTokens: Int {
+        get { controllerReasoningSettings.mergeBudget }
+        set { controllerReasoningSettings.mergeBudget = max(0, newValue) }
+    }
     public var controllerTemperature: Double
     public var translatorContext: Int
     public var translatorTemperature: Double
@@ -76,11 +100,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.translatorModel = translatorModel
         self.modelMode = modelMode
         self.controllerContext = controllerContext
-        self.controllerReasoning = controllerReasoning
-        self.plannerReadReasoning = plannerReadReasoning
-        self.plannerMergeReasoning = plannerMergeReasoning
-        self.plannerReadThinkingTokens = max(0, plannerReadThinkingTokens)
-        self.plannerMergeThinkingTokens = max(0, plannerMergeThinkingTokens)
         self.controllerTemperature = controllerTemperature
         self.translatorContext = translatorContext
         self.translatorTemperature = translatorTemperature
@@ -101,6 +120,18 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.genre = genre
         self.extraInstructions = extraInstructions
         self.systemPrompts = systemPrompts
+        let reasoning = ModelReasoningSettings(
+            legacyControllerEffort: controllerReasoning, plannerRead: plannerReadReasoning, plannerMerge: plannerMergeReasoning,
+            readBudget: max(0, plannerReadThinkingTokens), mergeBudget: max(0, plannerMergeThinkingTokens)
+        )
+        if reasoning != ModelReasoningSettings() { controllerReasoningSettings = reasoning }
+    }
+
+    private func reasoningKey(_ model: String) -> String { "\(provider.rawValue):\(model)" }
+
+    private var controllerReasoningSettings: ModelReasoningSettings {
+        get { reasoningByModel[reasoningKey(effectiveControllerModel), default: .init()] }
+        set { reasoningByModel[reasoningKey(effectiveControllerModel)] = newValue }
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -111,6 +142,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case systemPrompts
         case plannerReadReasoning, plannerMergeReasoning
         case plannerReadThinkingTokens, plannerMergeThinkingTokens
+        case reasoningByModel
     }
 
     public init(from decoder: Decoder) throws {
@@ -149,6 +181,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
             plannerReadThinkingTokens: try container.decodeIfPresent(Int.self, forKey: .plannerReadThinkingTokens) ?? 0,
             plannerMergeThinkingTokens: try container.decodeIfPresent(Int.self, forKey: .plannerMergeThinkingTokens) ?? 0
         )
+        if let stored = try container.decodeIfPresent([String: ModelReasoningSettings].self, forKey: .reasoningByModel) {
+            reasoningByModel = stored
+        } else if provider == .lmStudio, controllerReasoning != "low",
+                  let legacyEffort = PlannerReasoning(rawValue: controllerReasoning) {
+            controllerModelReasoning = legacyEffort.supported(by: provider)
+        }
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -159,7 +197,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(translatorModel, forKey: .translatorModel)
         try container.encode(modelMode, forKey: .modelMode)
         try container.encode(controllerContext, forKey: .controllerContext)
-        try container.encode(controllerReasoning, forKey: .controllerReasoning)
         try container.encode(controllerTemperature, forKey: .controllerTemperature)
         try container.encode(translatorContext, forKey: .translatorContext)
         try container.encode(translatorTemperature, forKey: .translatorTemperature)
@@ -179,10 +216,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(genre, forKey: .genre)
         try container.encode(extraInstructions, forKey: .extraInstructions)
         if !systemPrompts.isEmpty { try container.encode(systemPrompts, forKey: .systemPrompts) }
-        try container.encode(plannerReadReasoning, forKey: .plannerReadReasoning)
-        try container.encode(plannerMergeReasoning, forKey: .plannerMergeReasoning)
-        try container.encode(plannerReadThinkingTokens, forKey: .plannerReadThinkingTokens)
-        try container.encode(plannerMergeThinkingTokens, forKey: .plannerMergeThinkingTokens)
+        if !reasoningByModel.isEmpty { try container.encode(reasoningByModel, forKey: .reasoningByModel) }
     }
 
     private static func clampConcurrency(_ value: Int) -> Int {
@@ -203,6 +237,14 @@ public extension AppSettings {
         modelMode == .single || provider == .glmCodingPlan ? effectiveControllerModel : translatorModel.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    var effectivePlannerReadReasoning: PlannerReasoning { plannerEffort(plannerReadReasoning) }
+    var effectivePlannerMergeReasoning: PlannerReasoning { plannerEffort(plannerMergeReasoning) }
+
+    private func plannerEffort(_ preference: PlannerReasoning) -> PlannerReasoning {
+        let override = preference.supported(by: provider)
+        return override == .standard ? controllerModelReasoning.supported(by: provider) : override
+    }
+
     var effectiveTranslatorContext: Int { modelMode == .single ? controllerContext : translatorContext }
 
     var hasValidContextLengths: Bool {
@@ -218,11 +260,11 @@ public enum ModelMode: String, Codable, CaseIterable, Sendable {
 }
 
 public enum PlannerReasoning: String, Codable, Sendable {
-    case standard, low, medium, high, off
+    case standard, low, medium, high, on, off
 
     public static func options(for provider: ModelProvider) -> [Self] {
         switch provider {
-        case .glmCodingPlan: [.standard, .off]
+        case .glmCodingPlan: [.standard, .on, .off]
         case .lmStudio: [.standard, .low, .medium, .high]
         case .vllm: [.standard, .low, .medium, .high, .off]
         }
@@ -231,6 +273,15 @@ public enum PlannerReasoning: String, Codable, Sendable {
     public func supported(by provider: ModelProvider) -> Self {
         Self.options(for: provider).contains(self) ? self : .standard
     }
+}
+
+private struct ModelReasoningSettings: Codable, Equatable, Sendable {
+    var legacyControllerEffort = "low"
+    var effort: PlannerReasoning = .standard
+    var plannerRead: PlannerReasoning = .standard
+    var plannerMerge: PlannerReasoning = .standard
+    var readBudget = 0
+    var mergeBudget = 0
 }
 
 public enum ModelProvider: String, Codable, CaseIterable, Sendable {
@@ -790,6 +841,7 @@ public enum PipelineEvent: Sendable {
     case status(jobID: UUID, message: String)
     case activity(jobID: UUID, role: String, action: String, chunkIndex: Int? = nil)
     case stream(jobID: UUID, role: String, kind: String, text: String, chunkIndex: Int? = nil)
+    case streamReset(jobID: UUID, role: String, chunkIndex: Int?)
     case streamFinished(jobID: UUID, role: String, chunkIndex: Int)
     case snapshot(jobID: UUID, role: String, chunkOutput: AgentOutputSnapshot? = nil)
     case chunk(jobID: UUID, chunkIndex: Int)

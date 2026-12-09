@@ -125,6 +125,8 @@ final class TranslatorAppModel {
     @ObservationIgnored private let diaryStore: WorkspaceDiaryStore
     @ObservationIgnored private let credentialStore = KeychainCredentialStore()
     @ObservationIgnored private var worker: Task<Void, Never>?
+    @ObservationIgnored private var pendingOutputDeltas: [(jobID: UUID, role: String, kind: String, text: String, index: Int?)] = []
+    @ObservationIgnored private var outputUpdate: Task<Void, Never>?
 
     init() {
         let store = JobStore()
@@ -137,7 +139,7 @@ final class TranslatorAppModel {
     var controllerReasoning: String { modelOutputCache.output(for: selectedJobID).controllerReasoning }
     var controllerOutput: String { modelOutputCache.output(for: selectedJobID).controllerOutput }
     var controllerOutputInProgress: Bool { modelOutputCache.output(for: selectedJobID).isControllerOutputInProgress }
-    var translatorStream: String { modelOutputCache.output(for: selectedJobID).translator }
+    var latestOutputRole: String? { modelOutputCache.latestRole(for: selectedJobID) }
     func chunkOutputs(role: String) -> [ChunkModelOutput] {
         modelOutputCache.chunkOutputs(for: selectedJobID, role: role)
     }
@@ -383,7 +385,8 @@ final class TranslatorAppModel {
             var deferredPlanningJobs: Set<UUID> = []
             while !Task.isCancelled,
                   let jobID = self.jobQueue.pendingIDs.first(where: { !deferredPlanningJobs.contains($0) }) {
-                let runSettings = self.settings
+                var runSettings = self.settings
+                runSettings.pauseAfterOverview = false
                 let pipeline: TranslationPipeline
                 do {
                     pipeline = try self.makePipeline()
@@ -426,6 +429,8 @@ final class TranslatorAppModel {
                 }
                 continuation.finish()
                 await eventReader.value
+                self.flushOutputDeltas()
+                self.modelOutputCache.completeController(jobID: jobID)
                 self.activityGuard.finish(jobID)
                 await self.refresh()
                 if shouldStopQueue { break }
@@ -637,6 +642,17 @@ final class TranslatorAppModel {
     }
 
     private func consume(_ event: PipelineEvent) {
+        if case .stream(let jobID, let role, let kind, let text, let chunkIndex) = event {
+            pendingOutputDeltas.append((jobID, role, kind, text, chunkIndex))
+            if outputUpdate == nil {
+                outputUpdate = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(125)) } catch { return }
+                    self?.flushOutputDeltas()
+                }
+            }
+            return
+        }
+        flushOutputDeltas()
         switch event {
         case .status(let jobID, let message):
             updateActivity(jobID: jobID, message: message)
@@ -645,16 +661,18 @@ final class TranslatorAppModel {
             updateActivity(jobID: jobID, message: "\(role)：\(action)")
             modelOutputCache.begin(jobID: jobID, role: role, chunkIndex: chunkIndex)
             Task { await recordDiary(level: .info, category: .pipeline, jobID: jobID, message: "\(role)：\(action)") }
-        case .stream(let jobID, let role, let kind, let text, let chunkIndex):
-            modelOutputCache.append(jobID: jobID, role: role, kind: kind, text: text, chunkIndex: chunkIndex)
+        case .stream:
+            break
+        case .streamReset(let jobID, let role, let chunkIndex):
+            modelOutputCache.begin(jobID: jobID, role: role, chunkIndex: chunkIndex)
         case .streamFinished(let jobID, let role, let chunkIndex):
             modelOutputCache.finish(jobID: jobID, role: role, chunkIndex: chunkIndex)
         case .snapshot(let jobID, let role, let chunkOutput):
             if let chunkOutput { modelOutputCache.setSnapshot(chunkOutput, jobID: jobID, role: role) }
             if ["主控", "预读"].contains(role) { modelOutputCache.completeController(jobID: jobID) }
             Task { await refreshJob(jobID) }
-        case .chunk(_, _):
-            Task { await refresh() }
+        case .chunk(let jobID, _):
+            Task { await refreshJob(jobID) }
         case .log(let jobID, let message):
             Task { await recordDiary(level: .warning, category: .pipeline, jobID: jobID, message: message) }
             guard selectedJobID == jobID else { return }
@@ -662,5 +680,17 @@ final class TranslatorAppModel {
             logLines.append(message)
             if logLines.count > 300 { logLines.removeFirst(logLines.count - 300) }
         }
+    }
+
+    private func flushOutputDeltas() {
+        outputUpdate?.cancel()
+        outputUpdate = nil
+        guard !pendingOutputDeltas.isEmpty else { return }
+        var updated = modelOutputCache
+        for delta in pendingOutputDeltas {
+            updated.append(jobID: delta.jobID, role: delta.role, kind: delta.kind, text: delta.text, chunkIndex: delta.index)
+        }
+        pendingOutputDeltas.removeAll(keepingCapacity: true)
+        modelOutputCache = updated
     }
 }

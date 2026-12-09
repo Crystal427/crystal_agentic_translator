@@ -505,6 +505,76 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertNotNil(chatBodies.first { $0["response_format"] != nil })
     }
 
+    func testVLLMRetriesEmptyLengthCompletionsWithoutThinkingAndContinuesToTranslation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport { user in
+            if user.contains("通读原文") || user.contains("【源文】") { return "" }
+            return nil
+        }
+        let recoveringTransport = MockLMStudioTransport(
+            chatResponses: ["", plannerTestJSON(plannerTestGuide()),
+                            #"{"summary":"主人公打招呼。","new_terms":[],"translation_notes":[],"memory":"暂未发现伏笔。"}"#, "", "你好。"],
+            chatFinishReasons: ["length", "stop", "stop", "length", "stop"]
+        )
+        var settings = AppSettings(provider: .vllm, controllerModel: "qwen4", modelMode: .single,
+                                   plannerReadReasoning: .high, plannerReadThinkingTokens: 10_000)
+        settings.controllerModelReasoning = .medium
+        let sources = [SourceDocument(name: "test.txt", text: "こんにちは。")]
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: recoveringTransport))
+        let job = try await pipeline.createJob(name: "Retry", sources: sources, series: false, settings: settings)
+        let result = try await pipeline.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertEqual(result.chunks.first?.finalTranslation, "你好。")
+        XCTAssertEqual(result.chunks.first?.attempts.count, 1)
+        let requests = recoveringTransport.recordedRequests.compactMap { request in
+            try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        }
+        XCTAssertEqual(requests.map { $0["reasoning_effort"] as? String }, ["high", "none", "medium", "medium", "none", "medium"])
+        XCTAssertEqual(requests.compactMap { ($0["chat_template_kwargs"] as? [String: Bool])?["enable_thinking"] }, [false, false])
+        XCTAssertEqual(requests.compactMap { $0["thinking_token_budget"] as? Int }, [10_000])
+        XCTAssertTrue(requests.allSatisfy { $0["max_tokens"] == nil })
+
+        let failingPipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+        let failing = try await failingPipeline.createJob(name: "Retry limit", sources: sources, series: false, settings: settings)
+        do {
+            _ = try await failingPipeline.run(jobID: failing.id, settings: settings)
+            XCTFail("The request should fail after exhausting retries")
+        } catch LMStudioError.emptyCompletion {
+            let failed = try await store.loadJob(id: failing.id)
+            XCTAssertEqual(failed?.status, .failed)
+        }
+        XCTAssertEqual(transport.recordedRequests.count, 3)
+    }
+
+    func testReasoningPreferencesFollowModelAndProviderAcrossSettingsRoundTrip() throws {
+        let legacy = Data(#"{"provider":"vllm","controllerModel":"qwen4","translatorModel":"other","plannerReadReasoning":"high","plannerMergeReasoning":"medium","plannerReadThinkingTokens":6000}"#.utf8)
+        var settings = try JSONDecoder().decode(AppSettings.self, from: legacy)
+        XCTAssertEqual(settings.effectivePlannerReadReasoning, .high)
+        XCTAssertEqual(settings.effectivePlannerMergeReasoning, .medium)
+        XCTAssertEqual(settings.plannerReadThinkingTokens, 6_000)
+        settings.controllerModelReasoning = .low
+        settings.translatorModelReasoning = .off
+        settings.controllerModel = "other"
+        XCTAssertEqual(settings.effectivePlannerReadReasoning, .off)
+        XCTAssertEqual(settings.plannerReadThinkingTokens, 0)
+        settings.provider = .lmStudio
+        XCTAssertEqual(settings.controllerModelReasoning, .standard)
+        settings.controllerModelReasoning = .medium
+
+        settings = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(settings.controllerModelReasoning, .medium)
+        settings.provider = .vllm
+        settings.controllerModel = "qwen4"
+        XCTAssertEqual(settings.controllerModelReasoning, .low)
+        XCTAssertEqual(settings.translatorModelReasoning, .off)
+        XCTAssertEqual(settings.effectivePlannerReadReasoning, .high)
+        XCTAssertEqual(settings.plannerReadThinkingTokens, 6_000)
+        settings.modelMode = .single
+        XCTAssertEqual(settings.translatorModelReasoning, .low)
+    }
+
     func testVLLMSingleModelTranslatesChaptersInPreparedOrder() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1868,6 +1938,29 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
 }
 
 final class URLSessionTransportIntegrationTests: XCTestCase {
+    func testLongReasoningPublishesBoundedPreviewsAndPreservesFinalContent() async throws {
+        let reasoning = String(repeating: "你", count: 240)
+        let frame = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\(reasoning)\"}}]}\n\n"
+        let translation = String(repeating: "译文", count: 3_000)
+        let finalFrame = "data: {\"choices\":[{\"delta\":{\"content\":\"\(translation)\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let server = try LocalSSEHTTPServer(body: Data((String(repeating: frame, count: 3_020) + finalFrame).utf8))
+        let port = try server.start()
+        defer { server.stop() }
+        let client = LMStudioClient(baseURL: "http://127.0.0.1:\(port)", provider: .vllm)
+        let previews = StreamPreviewRecorder()
+        let response = try await client.chat(
+            model: "reasoning-model", prompt: ChatPrompt(system: "Translate.", user: "日本語"),
+            temperature: 0, maxTokens: nil, contextLength: 262_144, streamPreview: true
+        ) { previews.record($0, $1) }
+        let thoughts = previews.values.filter { $0.kind == "reasoning" }
+        XCTAssertFalse(thoughts.isEmpty)
+        XCTAssertLessThan(thoughts.count, 100)
+        XCTAssertTrue(thoughts.allSatisfy { $0.text.count <= StreamPreviewLimits.reasoning })
+        XCTAssertEqual(previews.values.last?.text, String(translation.suffix(StreamPreviewLimits.content)))
+        XCTAssertTrue(response.reasoning.isEmpty)
+        XCTAssertEqual(response.content, translation)
+    }
+
     func testVLLMReceivesContentAfterLongReasoningStream() async throws {
         let reasoning = String(repeating: "想", count: 512)
         let frame = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"\(reasoning)\"}}]}\n\n"
@@ -2296,6 +2389,17 @@ private struct ObservedChatTransport: LMStudioTransport {
             continuation.onTermination = { _ in task.cancel() }
         }
     }
+}
+
+private final class StreamPreviewRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [(kind: String, text: String)] = []
+
+    func record(_ kind: String, _ text: String) {
+        lock.withLock { events.append((kind, text)) }
+    }
+
+    var values: [(kind: String, text: String)] { lock.withLock { events } }
 }
 
 private final class LocalSSEHTTPServer: @unchecked Sendable {
