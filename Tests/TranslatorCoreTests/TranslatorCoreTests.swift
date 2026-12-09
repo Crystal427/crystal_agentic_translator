@@ -997,6 +997,41 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(userPrompts.filter { $0.contains("【逐句对照】") && $0.contains("僕はうなずいた。") }.count, 2)
     }
 
+    func testOversizedSentenceReviewFlagsUnreviewedTranslation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let settings = AppSettings(controllerModel: "controller", translatorModel: "translator",
+                                   controllerContext: 4_096, passScore: 80, maxRetries: 1, sentenceAlignedTranslation: true)
+        let pairs = (1...160).map {
+            SentenceTranslationPair(source: "第\($0)夜が来た。", translation: "第\($0)夜来临。")
+        }
+        let source = SourceDocument(name: "chapter.txt", text: pairs.map(\.source).joined())
+        let translation = pairs.map(\.translation).joined()
+        var attempt = TranslationAttempt(translation: translation)
+        attempt.sentencePairs = pairs
+        let chunk = TranslationChunk(index: 0, fileIndex: 0, fileName: source.name, source: source.text,
+                                     status: .translated, attempts: [attempt])
+        let guide = TranslationGuide(titleZh: "测试", sourceLanguage: "日语")
+        let plainPrompt = PromptBuilder.reviewer(chunk: chunk, translation: translation, guide: guide,
+                                               settings: settings, qualityFindings: [])
+        XCTAssertLessThan(TranslationTextMetrics.estimatedTokens(plainPrompt.system + "\n" + plainPrompt.user) + 768,
+                          settings.controllerContext)
+        let job = TranslationJob(name: "Imported alignment", series: false, sourceFiles: [source], chunks: [chunk], guide: guide)
+        try await store.save(job)
+        let transport = MockLMStudioTransport()
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, transport: transport))
+        let finished = try await pipeline.run(jobID: job.id, settings: settings)
+        let result = try XCTUnwrap(finished.chunks.first)
+        XCTAssertEqual(result.attempts.count, 1)
+        XCTAssertEqual(result.status, .flagged)
+        XCTAssertTrue(result.needsHumanReview)
+        XCTAssertEqual(result.latestAttempt?.review?.modelReviewed, false)
+        XCTAssertTrue(result.latestAttempt?.review?.comment.contains("主控上下文不足") == true)
+        XCTAssertNil(result.reviewScore)
+        XCTAssertEqual(result.finalTranslation, translation)
+    }
+
     func testPassingRetryBecomesFinalEvenWhenRejectedDraftScoredHigher() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

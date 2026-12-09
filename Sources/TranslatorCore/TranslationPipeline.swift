@@ -988,13 +988,30 @@ public struct TranslationPipeline: Sendable {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
-            return ChunkReview(review: TranslationQuality.fallbackReview(for: report), snapshot: nil, tokens: 0)
+            var review = TranslationQuality.fallbackReview(for: report)
+            if attempt.sentencePairs != nil {
+                review.verdict = "revise"
+                if case LMStudioError.insufficientContext = error {
+                    review.comment = "主控上下文不足，无法完成逐句审校。请增加主控模型上下文后重试，或用更小的片段上限新建任务。"
+                } else {
+                    review.comment = "未取得模型逐句审校结果，请人工复核或重试。"
+                }
+            }
+            return ChunkReview(review: review, snapshot: nil, tokens: 0)
         }
     }
 
     private func applyReview(_ review: TranslationReview, to chunk: inout TranslationChunk, settings: AppSettings) {
         guard let attemptIndex = chunk.attempts.indices.last else { return }
         chunk.attempts[attemptIndex].review = review
+        if chunk.attempts[attemptIndex].sentencePairs != nil && !review.modelReviewed
+            && !review.automaticChecks.contains(where: \.hard) {
+            chunk.finalTranslation = chunk.attempts[attemptIndex].translation
+            chunk.reviewScore = nil
+            chunk.status = .flagged
+            chunk.needsHumanReview = true
+            return
+        }
         let cycleStart = min(chunk.attempts.count, max(0, chunk.retryCycleStartIndex ?? 0))
         let passed = !review.automaticChecks.contains(where: \.hard) && review.verdict == "pass" && review.score >= settings.passScore
         if passed {
