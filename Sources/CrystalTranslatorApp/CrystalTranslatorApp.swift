@@ -374,14 +374,24 @@ final class TranslatorAppModel {
         isWorking = true
         worker = Task { [weak self] in
             guard let self else { return }
-            while !Task.isCancelled, let jobID = self.jobQueue.dequeue() {
+            while !Task.isCancelled, let nextID = self.jobQueue.pendingIDs.first {
+                let runSettings = self.settings
+                let pipeline: TranslationPipeline
+                do {
+                    pipeline = try self.makePipeline()
+                } catch {
+                    let message = WorkspaceDiaryStore.redact(error.localizedDescription)
+                    self.errorMessage = message
+                    await self.recordDiary(level: .error, category: .queue, jobID: nextID, message: message)
+                    break
+                }
+                guard let jobID = self.jobQueue.dequeue() else { break }
                 guard self.activityGuard.begin(jobID) else { continue }
                 self.updateActivity(jobID: jobID, message: "正在启动…")
                 await self.recordDiary(level: .info, category: .queue, jobID: jobID, message: "任务开始运行")
                 var shouldStopQueue = false
                 do {
-                    let pipeline = try self.makePipeline()
-                    let result = try await pipeline.run(jobID: jobID, settings: self.settings) { [weak self] event in
+                    let result = try await pipeline.run(jobID: jobID, settings: runSettings) { [weak self] event in
                         Task { @MainActor in self?.consume(event) }
                     }
                     shouldStopQueue = result.status == .paused
