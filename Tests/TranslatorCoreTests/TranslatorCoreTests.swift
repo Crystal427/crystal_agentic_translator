@@ -615,6 +615,26 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertNil(models[1].maxModelLength)
     }
 
+    func testLongNovelProfileKeepsExpandedLimitsAndRetainsLongScoutMemory() async throws {
+        let original = AppSettings(provider: .vllm, controllerModel: "served/model", modelMode: .single,
+                                   controllerContext: 128_000, maxChunkCharacters: 32_768, contextCharacters: 8_192,
+                                   memoryMaxCharacters: 6_144, summaryMaxCharacters: 1_200)
+        let encoded = try JSONEncoder().encode(SettingsProfileFile(name: "Novel", settings: original))
+        let settings = try JSONDecoder().decode(SettingsProfileFile.self, from: encoded).settings
+        XCTAssertEqual(settings, original)
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transport = MockLMStudioTransport(longScoutMemory: true)
+        let client = LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport)
+        let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: client)
+        let job = try await pipeline.createJob(name: "Novel", sources: [SourceDocument(name: "01.txt", text: "Hello.")],
+                                               series: false, settings: settings)
+        let finished = try await pipeline.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(finished.status, .completed)
+        XCTAssertEqual(finished.memory.count, 5_000)
+    }
+
     func testPlannerRetriesMalformedStructuredResponse() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

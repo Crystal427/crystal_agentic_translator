@@ -1378,13 +1378,22 @@ struct SettingsView: View {
                 LabeledContent("翻译温度") { Slider(value: $model.settings.translatorTemperature, in: 0...(model.settings.provider == .lmStudio ? 0.5 : 1), step: 0.1).frame(maxWidth: 260); Text(model.settings.translatorTemperature.formatted(.number.precision(.fractionLength(1)))) }
             }
             Section("翻译流程") {
-                LabeledContent("新任务片段上限") { Stepper("\(model.settings.maxChunkCharacters.formatted()) 字", value: $model.settings.maxChunkCharacters, in: 2_000...16_384, step: 512) }
-                LabeledContent("上下文窗口") { Stepper("\(model.settings.contextCharacters) 字", value: $model.settings.contextCharacters, in: 0...2_048, step: 64) }
+                LabeledContent("新任务片段上限") {
+                    Stepper("\(model.settings.maxChunkCharacters.formatted()) 字", value: $model.settings.maxChunkCharacters, in: 2_000...32_768, step: 512)
+                }
+                LabeledContent("新任务片段前后文（各）") {
+                    Stepper("\(model.settings.contextCharacters.formatted()) 字", value: $model.settings.contextCharacters, in: 0...8_192, step: 128)
+                }
                 LabeledContent("批次大小") { Stepper("\(model.settings.batchSize)", value: $model.settings.batchSize, in: 2...4) }
                 LabeledContent("通过分数") { Stepper("\(model.settings.passScore)", value: $model.settings.passScore, in: 0...100, step: 5) }
                 LabeledContent("最大重试次数") { Stepper("\(model.settings.maxRetries)", value: $model.settings.maxRetries, in: 0...5) }
-                Picker("记忆上限", selection: $model.settings.memoryMaxCharacters) { Text("1024 字").tag(1_024); Text("2048 字").tag(2_048) }
-                LabeledContent("概述长度上限") { Stepper("\(model.settings.summaryMaxCharacters) 字", value: $model.settings.summaryMaxCharacters, in: 40...500, step: 20) }
+                LabeledContent("累计剧情记忆上限") {
+                    Stepper("\(model.settings.memoryMaxCharacters.formatted()) 字", value: $model.settings.memoryMaxCharacters,
+                            in: AppSettings.plotMemoryCharacterRange, step: 512)
+                }
+                LabeledContent("单片段概述上限") {
+                    Stepper("\(model.settings.summaryMaxCharacters.formatted()) 字", value: $model.settings.summaryMaxCharacters, in: 40...2_000, step: 20)
+                }
                 Toggle("大纲生成后暂停，等待确认", isOn: $model.settings.pauseAfterOverview)
                 TextField("源语言（auto 自动识别）", text: $model.settings.sourceLanguage)
                 TextField("目标语言", text: $model.settings.targetLanguage)

@@ -1,6 +1,8 @@
 import Foundation
 
 public struct AppSettings: Codable, Equatable, Sendable {
+    public static let plotMemoryCharacterRange = 1_024...16_384
+
     public var provider: ModelProvider
     public var baseURL: String
     public var apiToken: String
@@ -75,7 +77,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.maxRetries = max(0, maxRetries)
         self.overviewMaxWindows = max(1, overviewMaxWindows)
         self.pauseAfterOverview = pauseAfterOverview
-        self.memoryMaxCharacters = memoryMaxCharacters == 1_024 ? 1_024 : 2_048
+        self.memoryMaxCharacters = min(max(memoryMaxCharacters, Self.plotMemoryCharacterRange.lowerBound),
+                                       Self.plotMemoryCharacterRange.upperBound)
         self.summaryMaxCharacters = max(40, summaryMaxCharacters)
         self.sourceLanguage = sourceLanguage
         self.targetLanguage = targetLanguage
