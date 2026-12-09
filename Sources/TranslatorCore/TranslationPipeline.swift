@@ -58,14 +58,22 @@ public struct TranslationPipeline: Sendable {
         let contextAfterInstructions = max(0, max(0, modelContext) - 4_096)
         let contextAfterMemory = max(0, contextAfterInstructions - settings.memoryMaxCharacters)
         let contentBudget = max(0, contextAfterMemory - settings.summaryMaxCharacters)
-        let adjacentCharacters = min(settings.contextCharacters, contentBudget / 4)
-        let chunkCharacters = min(settings.maxChunkCharacters, max(256, contentBudget / 2 - adjacentCharacters))
         var normalizedSources: [SourceDocument] = []
         var chunks: [TranslationChunk] = []
         var documentSections: [DocumentSection] = []
         for source in sources {
             let normalized = TextProcessor.normalize(source.text)
             guard !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let estimatedDensity = Double(estimateTokens(normalized)) / Double(normalized.count)
+            // Size mixed text for its CJK passages and allow for translation into denser text.
+            let cjk = normalized.unicodeScalars.contains(where: TranslationTextMetrics.isCJKScript)
+            let sourceDensity = max(cjk ? 1 : 0.3, estimatedDensity)
+            let translationDensity = max(0.5, sourceDensity)
+            let adjacentLimit = Double(contentBudget / 4) / sourceDensity
+            let adjacentCharacters = Int(min(Double(max(0, settings.contextCharacters)), adjacentLimit))
+            let remainingBudget = Double(contentBudget) - 2 * Double(adjacentCharacters) * sourceDensity
+            let chunkLimit = max(256, remainingBudget / (sourceDensity + translationDensity))
+            let chunkCharacters = chunkLimit < Double(settings.maxChunkCharacters) ? Int(chunkLimit) : settings.maxChunkCharacters
             let document = SourceDocument(id: source.id, name: source.name, text: normalized)
             normalizedSources.append(document)
             let fileIndex = normalizedSources.count - 1

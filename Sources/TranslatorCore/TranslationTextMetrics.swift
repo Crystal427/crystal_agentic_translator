@@ -26,7 +26,7 @@ public enum TranslationTextMetrics {
         }
     }
 
-    private static func isCJKScript(_ scalar: Unicode.Scalar) -> Bool {
+    static func isCJKScript(_ scalar: Unicode.Scalar) -> Bool {
         let value = scalar.value
         return (0x3000...0x303F).contains(value)
             || (0x3040...0x30FF).contains(value)

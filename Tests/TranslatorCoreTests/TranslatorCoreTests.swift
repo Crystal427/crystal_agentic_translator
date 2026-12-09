@@ -661,6 +661,18 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(large.chunks.first?.rawText, source)
     }
 
+    func testSmallVLLMContextAvoidsHundredsOfShortEnglishChunks() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = AppSettings(provider: .vllm, controllerContext: 8_192)
+        let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm))
+        let source = String(repeating: "She walked through the garden and stopped at the gate. ", count: 3_700).trimmingCharacters(in: .whitespaces)
+        let job = try await pipeline.createJob(name: "Garden", sources: [SourceDocument(name: "01.txt", text: source)],
+                                               series: false, settings: settings)
+        XCTAssertLessThan(job.chunks.count, 130)
+        XCTAssertEqual(job.chunks.map(\.rawText).joined(), source)
+    }
+
     func testPlannerRetriesMalformedStructuredResponse() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
