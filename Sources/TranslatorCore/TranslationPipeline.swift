@@ -448,11 +448,12 @@ public struct TranslationPipeline: Sendable {
         try await withThrowingTaskGroup(of: (Int, ChunkTranslation).self) { group in
             var pending = indices
             var activeFiles: Set<Int> = []
+            var failure: Error?
             while true {
-                try Task.checkCancellation()
+                if Task.isCancelled || failure != nil { group.cancelAll() }
                 let activeBeforeScheduling = activeFiles.count
                 // The next chunk in a file can start once its predecessor's draft is saved.
-                while activeFiles.count < settings.requestConcurrency,
+                while !Task.isCancelled, failure == nil, activeFiles.count < settings.requestConcurrency,
                       let offset = pending.firstIndex(where: { !activeFiles.contains(job.chunks[$0].fileIndex) }) {
                     let index = pending.remove(at: offset)
                     let chunk = job.chunks[index]
@@ -466,7 +467,12 @@ public struct TranslationPipeline: Sendable {
                     }
                 }
                 if activeFiles.count > activeBeforeScheduling { try await store.save(job) }
-                guard let (index, result) = try await group.next() else { break }
+                // Even on pause, persist successful results that were already in flight.
+                guard let outcome = await group.nextResult() else { break }
+                guard case .success(let (index, result)) = outcome else {
+                    if case .failure(let error) = outcome, failure == nil { failure = error }
+                    continue
+                }
                 job.totalTokens += result.tokens
                 job.translatorTokens += result.tokens
                 job.chunks[index].attempts.append(result.attempt)
@@ -477,6 +483,8 @@ public struct TranslationPipeline: Sendable {
                 activeFiles.remove(job.chunks[index].fileIndex)
                 onEvent(.chunk(jobID: jobID, chunkIndex: job.chunks[index].index))
             }
+            try Task.checkCancellation()
+            if let failure { throw failure }
         }
     }
 
@@ -531,9 +539,10 @@ public struct TranslationPipeline: Sendable {
             }
             let round = Set(pending.map { job.chunks[$0].index })
             var active = 0
+            var failure: Error?
             while true {
-                try Task.checkCancellation()
-                while active < settings.requestConcurrency, let offset = pending.firstIndex(where: {
+                if Task.isCancelled || failure != nil { group.cancelAll() }
+                while !Task.isCancelled, failure == nil, active < settings.requestConcurrency, let offset = pending.firstIndex(where: {
                     canReview(job.chunks[$0], in: job, round: round)
                 }) {
                     let index = pending.remove(at: offset)
@@ -548,8 +557,12 @@ public struct TranslationPipeline: Sendable {
                     }
                     active += 1
                 }
-                guard let (index, result) = try await group.next() else { break }
+                guard let outcome = await group.nextResult() else { break }
                 active -= 1
+                guard case .success(let (index, result)) = outcome else {
+                    if case .failure(let error) = outcome, failure == nil { failure = error }
+                    continue
+                }
                 job.totalTokens += result.tokens
                 job.controllerTokens += result.tokens
                 if let snapshot = result.snapshot { storeAgentSnapshot(snapshot, in: &job) }
@@ -559,6 +572,8 @@ public struct TranslationPipeline: Sendable {
                 onEvent(.snapshot(jobID: jobID, role: "审校", chunkOutput: result.snapshot))
                 onEvent(.chunk(jobID: jobID, chunkIndex: job.chunks[index].index))
             }
+            try Task.checkCancellation()
+            if let failure { throw failure }
         }
     }
 

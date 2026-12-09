@@ -1027,6 +1027,51 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(resumedTransport.recordedRequests.count, 1)
     }
 
+    func testPauseDrainsAnAlreadyFinishedConcurrentReview() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let releaseSecond = AsyncStream.makeStream(of: Void.self)
+        let secondFinished = DispatchSemaphore(value: 0)
+        let transport = ObservedChatTransport { user in
+            if user.contains("审校第 2 个片段") {
+                for await _ in releaseSecond.stream {}
+            }
+        }
+        let settings = AppSettings(provider: .vllm, concurrentRequests: 2)
+        let source = SourceDocument(name: "story.txt", text: "First. Second.")
+        let chunks = ["First.", "Second."].enumerated().map { index, text in
+            TranslationChunk(index: index, fileIndex: 0, fileName: source.name, source: text, status: .translated,
+                             attempts: [TranslationAttempt(translation: "译文 \(index)。")])
+        }
+        var job = TranslationJob(name: "Drain", series: false, sourceFiles: [source], chunks: chunks)
+        job.guide = TranslationGuide(titleZh: "测试", sourceLanguage: "英语")
+        try await store.save(job)
+        let jobID = job.id
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+        let run = Task {
+            try await pipeline.run(jobID: jobID, settings: settings) { event in
+                switch event {
+                case .chunk(_, 0):
+                    releaseSecond.continuation.finish()
+                    // The second child finishes while the parent is still committing the first result.
+                    XCTAssertEqual(secondFinished.wait(timeout: .now() + 5), .success)
+                    withUnsafeCurrentTask { $0?.cancel() }
+                case .streamFinished(_, "审校", 1):
+                    secondFinished.signal()
+                default:
+                    break
+                }
+            }
+        }
+        let paused = try await run.value
+        XCTAssertEqual(paused.status, .paused)
+        XCTAssertEqual(paused.chunks.map(\.status), [.done, .done])
+        XCTAssertEqual(paused.controllerTokens, 40)
+        let reloaded = try await store.loadJob(id: jobID)
+        XCTAssertEqual(reloaded?.chunks.map(\.status), [.done, .done])
+    }
+
     func testConcurrencyDefaultsForOlderProfilesAndClampsImportedSettings() throws {
         let decoder = JSONDecoder()
         XCTAssertEqual(try decoder.decode(AppSettings.self, from: Data("{}".utf8)).concurrentRequests, 1)
