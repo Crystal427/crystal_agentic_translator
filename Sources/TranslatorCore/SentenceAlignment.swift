@@ -57,10 +57,11 @@ struct AlignedSentencePlan {
             let line = String(source[range])
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             let isSectionMarker = TextChunker.isSectionHeading(trimmed) || TextChunker.isSectionDivider(trimmed)
-            // A single break in an unfinished line may be a TXT wrap. Keep paragraph indentation and dialogue starts.
+            // A single break in an unfinished line may be a TXT wrap. Keep visible paragraph, speech and list markers.
             let joinsPrevious = previousLineContinues && !isSectionMarker
                 && pendingWhitespace.filter(\.isNewline).count == 1
-                && line.first.map { !$0.isWhitespace && !"「『“\"‘（(—―–-".contains($0) } == true
+                && line.first.map { !$0.isWhitespace && !"「『“\"‘（(—―–-・•●◦○▪‣*＊".contains($0) } == true
+                && !line.hasPrefix("+ ")
             tokenizer.string = line
             var cursor = line.startIndex
             for token in tokenizer.tokens(for: line.startIndex..<line.endIndex) {

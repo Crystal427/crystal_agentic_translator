@@ -960,6 +960,18 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(plan.assemble(response).text, "——那我\n——够了。")
     }
 
+    func testAlignedSentencesPreserveUnpunctuatedLists() {
+        let source = "買い物\n・りんご\n・牛乳\n* パン\n+ 卵"
+        let plan = AlignedSentencePlan(source: source, language: "日语")
+        XCTAssertEqual(plan.sentences.map(\.source), ["買い物", "・りんご", "・牛乳", "* パン", "+ 卵"])
+        let response = AlignedSentencePlan.Response(sentences: [
+            .init(id: 1, translation: "购物清单"), .init(id: 2, translation: "・苹果"),
+            .init(id: 3, translation: "・牛奶"), .init(id: 4, translation: "* 面包"),
+            .init(id: 5, translation: "+ 鸡蛋")
+        ])
+        XCTAssertEqual(plan.assemble(response).text, "购物清单\n・苹果\n・牛奶\n* 面包\n+ 鸡蛋")
+    }
+
     func testSentenceAlignedTranslationRetriesInvalidIDsAndReviewsNumberedPairs() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
