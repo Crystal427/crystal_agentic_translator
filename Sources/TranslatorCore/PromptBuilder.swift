@@ -75,7 +75,7 @@ public extension AppSettings {
 }
 
 public enum PromptBuilder {
-    public static func planner(text: String, windowIndex: Int, windowCount: Int? = nil, existing: TranslationGuide?, settings: AppSettings, fileName: String = "", sections: [DocumentSection] = []) -> ChatPrompt {
+    public static func planner(text: String, windowIndex: Int, windowCount: Int? = nil, existing: TranslationGuide?, settings: AppSettings, fileName: String = "", sections: [DocumentSection] = [], independent: Bool = false) -> ChatPrompt {
         let explicitSections = sections.filter(\.isExplicit)
         let existingText: String
         if let existing {
@@ -93,7 +93,7 @@ public enum PromptBuilder {
             existingText = ""
         }
         let user = """
-        【任务】通读原文，为作品制定具体、可执行的翻译指导大纲。
+        【任务】\(independent ? "通读原文，只为当前窗口提取剧情、人物别名、称呼变化、伏笔和专名证据，供后续按原文顺序合并。专名译法暂定。" : "通读原文，为作品制定具体、可执行的翻译指导大纲。")
         目标语言：\(settings.targetLanguage)
         额外要求：\(settings.extraInstructions)
         \(existingText)
@@ -106,6 +106,29 @@ public enum PromptBuilder {
         \(text)
         >>>
         输出 title_zh、source_language、genre、synopsis（300字内）、style（narration/tone/diction/dialogue/punctuation）、characters（所有有名字的出场人物，含 source/target/gender/role/voice/aliases；gender 只能是男、女、未知；全名和每个别称都要列出并保持译名一致）、terms（地名、组织、物品、技能招式、特殊称谓等专名，含 source/target/category/note；category 只能是人名、地名、组织、物品、术语、称谓、其他，不收录普通词汇）、rules（3至8条具体可执行的翻译守则）、sections（只描述本窗口出现且有证据的小节，含 section_id、source_title、section_type、summary、evidence；判断多个小节是否各自构成独立故事/篇章时必须依据明确标题或原文证据，不确定时说明不确定；evidence 必须逐字引用当前窗口）。角色译名和其他专名先到先得。source 必须逐字照抄原文（含大小写），不得收录当前窗口原文中不存在的专名或 section_id。
+        """
+        return ChatPrompt(system: settings.systemPrompt(for: .planner), user: user)
+    }
+
+    static func plannerMerge(previous: TranslationGuide?, drafts: [(index: Int, fileName: String, guide: TranslationGuide)],
+                             conflictEvidence: [String] = [], includeDetails: Bool, settings: AppSettings) -> ChatPrompt {
+        func outline(_ guide: TranslationGuide) -> String {
+            if includeDetails { return json(guide) }
+            return "\(guide.titleZh)｜\(guide.sourceLanguage)｜\(guide.genre)｜\(guide.synopsis.prefix(300))"
+        }
+        let readings = drafts.map { "窗口 \($0.index + 1) · \($0.fileName)\n\(outline($0.guide))" }.joined(separator: "\n")
+        let evidence = conflictEvidence.isEmpty ? "" : "\n【译名冲突处的原文】\n" + conflictEvidence.joined(separator: "\n")
+        let user = """
+        【任务】按原文顺序合并大纲。根据初读证据修订已有的大纲，保持剧情因果、人物称呼变化和跨窗口伏笔，证据不足时保留不确定性。
+        目标语言：\(settings.targetLanguage)
+        额外要求：\(settings.extraInstructions)
+        【此前合并的大纲】
+        \(previous.map(outline) ?? "无")
+        【依原文顺序排列的初读记录】
+        \(readings)
+        \(evidence)
+        输出 title_zh、source_language、genre、synopsis（300字内）、style（narration/tone/diction/dialogue/punctuation）、rules（3至8条）。
+        仅在初读证据明确支持同一人物的不同称呼时，在 characters 中返回该人物已有的 source 和相应 aliases。沿用先出现的固定译名，不编造证据。terms 和 sections 输出空数组，由程序保留初读记录。
         """
         return ChatPrompt(system: settings.systemPrompt(for: .planner), user: user)
     }

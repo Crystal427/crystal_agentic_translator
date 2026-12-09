@@ -12,6 +12,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var modelMode: ModelMode
     public var controllerContext: Int
     public var controllerReasoning: String
+    public var plannerReadReasoning: PlannerReasoning
+    public var plannerMergeReasoning: PlannerReasoning
+    public var plannerReadThinkingTokens: Int
+    public var plannerMergeThinkingTokens: Int
     public var controllerTemperature: Double
     public var translatorContext: Int
     public var translatorTemperature: Double
@@ -59,7 +63,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
         targetLanguage: String = "简体中文",
         genre: String = "小说",
         extraInstructions: String = "",
-        systemPrompts: [String: String] = [:]
+        systemPrompts: [String: String] = [:],
+        plannerReadReasoning: PlannerReasoning = .standard,
+        plannerMergeReasoning: PlannerReasoning = .standard,
+        plannerReadThinkingTokens: Int = 0,
+        plannerMergeThinkingTokens: Int = 0
     ) {
         self.provider = provider
         self.baseURL = baseURL
@@ -69,6 +77,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.modelMode = modelMode
         self.controllerContext = controllerContext
         self.controllerReasoning = controllerReasoning
+        self.plannerReadReasoning = plannerReadReasoning
+        self.plannerMergeReasoning = plannerMergeReasoning
+        self.plannerReadThinkingTokens = max(0, plannerReadThinkingTokens)
+        self.plannerMergeThinkingTokens = max(0, plannerMergeThinkingTokens)
         self.controllerTemperature = controllerTemperature
         self.translatorContext = translatorContext
         self.translatorTemperature = translatorTemperature
@@ -97,6 +109,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case contextCharacters, batchSize, concurrentRequests, passScore, maxRetries, overviewMaxWindows, pauseAfterOverview
         case memoryMaxCharacters, summaryMaxCharacters, sourceLanguage, targetLanguage, genre, extraInstructions
         case systemPrompts
+        case plannerReadReasoning, plannerMergeReasoning
+        case plannerReadThinkingTokens, plannerMergeThinkingTokens
     }
 
     public init(from decoder: Decoder) throws {
@@ -129,7 +143,11 @@ public struct AppSettings: Codable, Equatable, Sendable {
             targetLanguage: try container.decodeIfPresent(String.self, forKey: .targetLanguage) ?? defaults.targetLanguage,
             genre: try container.decodeIfPresent(String.self, forKey: .genre) ?? defaults.genre,
             extraInstructions: try container.decodeIfPresent(String.self, forKey: .extraInstructions) ?? defaults.extraInstructions,
-            systemPrompts: try container.decodeIfPresent([String: String].self, forKey: .systemPrompts) ?? [:]
+            systemPrompts: try container.decodeIfPresent([String: String].self, forKey: .systemPrompts) ?? [:],
+            plannerReadReasoning: try container.decodeIfPresent(PlannerReasoning.self, forKey: .plannerReadReasoning) ?? .standard,
+            plannerMergeReasoning: try container.decodeIfPresent(PlannerReasoning.self, forKey: .plannerMergeReasoning) ?? .standard,
+            plannerReadThinkingTokens: try container.decodeIfPresent(Int.self, forKey: .plannerReadThinkingTokens) ?? 0,
+            plannerMergeThinkingTokens: try container.decodeIfPresent(Int.self, forKey: .plannerMergeThinkingTokens) ?? 0
         )
     }
 
@@ -161,6 +179,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(genre, forKey: .genre)
         try container.encode(extraInstructions, forKey: .extraInstructions)
         if !systemPrompts.isEmpty { try container.encode(systemPrompts, forKey: .systemPrompts) }
+        try container.encode(plannerReadReasoning, forKey: .plannerReadReasoning)
+        try container.encode(plannerMergeReasoning, forKey: .plannerMergeReasoning)
+        try container.encode(plannerReadThinkingTokens, forKey: .plannerReadThinkingTokens)
+        try container.encode(plannerMergeThinkingTokens, forKey: .plannerMergeThinkingTokens)
     }
 
     private static func clampConcurrency(_ value: Int) -> Int {
@@ -193,6 +215,22 @@ public extension AppSettings {
 public enum ModelMode: String, Codable, CaseIterable, Sendable {
     case dual
     case single
+}
+
+public enum PlannerReasoning: String, Codable, Sendable {
+    case standard, low, medium, high, off
+
+    public static func options(for provider: ModelProvider) -> [Self] {
+        switch provider {
+        case .glmCodingPlan: [.standard, .off]
+        case .lmStudio: [.standard, .low, .medium, .high]
+        case .vllm: [.standard, .low, .medium, .high, .off]
+        }
+    }
+
+    public func supported(by provider: ModelProvider) -> Self {
+        Self.options(for: provider).contains(self) ? self : .standard
+    }
 }
 
 public enum ModelProvider: String, Codable, CaseIterable, Sendable {
@@ -427,14 +465,17 @@ public struct PlannerCheckpoint: Codable, Equatable, Sendable {
     public var nextOffset: Int
     public var mergedGuide: TranslationGuide
     public var completedWindows: [PlannerWindowEvidence]
+    // Non-nil for parallel planning, keyed by zero-based source window order.
+    public var pendingDrafts: [Int: TranslationGuide]?
 
-    public init(sourceDigest: String, configurationDigest: String, nextFileIndex: Int, nextOffset: Int, mergedGuide: TranslationGuide, completedWindows: [PlannerWindowEvidence]) {
+    public init(sourceDigest: String, configurationDigest: String, nextFileIndex: Int, nextOffset: Int, mergedGuide: TranslationGuide, completedWindows: [PlannerWindowEvidence], pendingDrafts: [Int: TranslationGuide]? = nil) {
         self.sourceDigest = sourceDigest
         self.configurationDigest = configurationDigest
         self.nextFileIndex = nextFileIndex
         self.nextOffset = nextOffset
         self.mergedGuide = mergedGuide
         self.completedWindows = completedWindows
+        self.pendingDrafts = pendingDrafts
     }
 }
 

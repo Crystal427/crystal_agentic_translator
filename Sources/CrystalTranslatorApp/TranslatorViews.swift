@@ -328,6 +328,7 @@ private struct ProgressDashboard: View {
     @Bindable var model: TranslatorAppModel
     @State private var translationSelection: Int?
     @State private var reviewSelection: Int?
+    @State private var plannerSelection: Int?
     private var job: TranslationJob? { model.selectedJob }
 
     var body: some View {
@@ -459,14 +460,14 @@ private struct ProgressDashboard: View {
         outputs.first(where: { $0.id == selection }) ?? outputs.last(where: \.isInProgress) ?? outputs.last
     }
 
-    private func outputPicker(_ title: String, outputs: [ChunkModelOutput], selection: Binding<Int?>) -> some View {
+    private func outputPicker(_ title: String, outputs: [ChunkModelOutput], selection: Binding<Int?>, unit: String = "段") -> some View {
         let availableSelection = Binding<Int?> {
             outputs.contains(where: { $0.id == selection.wrappedValue }) ? selection.wrappedValue : nil
         } set: { selection.wrappedValue = $0 }
         return Picker(title, selection: availableSelection) {
             Text("自动").tag(nil as Int?)
             ForEach(outputs.sorted { $0.id < $1.id }) { output in
-                Text("第 \(output.id + 1) 段\(output.isInProgress ? " · 进行中" : "")").tag(Optional(output.id))
+                Text("第 \(output.id + 1) \(unit)\(output.isInProgress ? " · 进行中" : "")").tag(Optional(output.id))
             }
         }
         .labelsHidden()
@@ -506,10 +507,14 @@ private struct ProgressDashboard: View {
     }
 
     private var controllerPanel: some View {
-        let snapshots = model.selectedJob?.agentOutputSnapshots ?? []
-        let outputs = model.chunkOutputs(role: "审校")
-        let output = model.controllerOutputInProgress && reviewSelection == nil
-            ? nil : selectedOutput(outputs, selection: reviewSelection)
+        let snapshots = job?.agentOutputSnapshots ?? []
+        let drafts = model.chunkOutputs(role: "大纲初读")
+        let planning = !drafts.isEmpty && (job?.guide == nil || job?.status == .awaitingGuide)
+        let reviews = model.chunkOutputs(role: "审校")
+        let output = planning
+            ? drafts.first(where: { $0.id == plannerSelection })
+                ?? (model.controllerOutputInProgress ? nil : drafts.last(where: \.isInProgress))
+            : (model.controllerOutputInProgress && reviewSelection == nil ? nil : selectedOutput(reviews, selection: reviewSelection))
         let reasoning = output?.reasoning ?? model.controllerReasoning
         let content = output?.content ?? model.controllerOutput
         let isInProgress = output?.isInProgress ?? model.controllerOutputInProgress
@@ -519,15 +524,17 @@ private struct ProgressDashboard: View {
             HStack {
                 Label("主控 Agent", systemImage: "brain.head.profile").font(.headline).foregroundStyle(.purple)
                 Spacer()
-                if outputs.count > 1 {
-                    outputPicker("审校片段", outputs: outputs, selection: $reviewSelection)
+                if planning {
+                    outputPicker("大纲初读窗口", outputs: drafts, selection: $plannerSelection, unit: "个窗口")
+                } else if reviews.count > 1 {
+                    outputPicker("审校片段", outputs: reviews, selection: $reviewSelection)
                 }
             }
             GeometryReader { geometry in
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 10) {
                         if content.isEmpty && reasoning.isEmpty && selectedSnapshot == nil && (output != nil || snapshots.isEmpty) {
-                            Text(output?.isInProgress == false ? "此片段没有模型审校输出" : "等待模型输出…")
+                            Text(output?.isInProgress == false ? (planning ? "此窗口没有模型初读输出" : "此片段没有模型审校输出") : "等待模型输出…")
                                 .foregroundStyle(.secondary)
                         }
                         if !reasoning.isEmpty {
@@ -547,7 +554,7 @@ private struct ProgressDashboard: View {
                             }
                         }
                         if let selectedSnapshot { AgentSnapshotView(snapshot: selectedSnapshot) }
-                        ForEach(snapshots.filter { output == nil || $0.role != "reviewer" }) { snapshot in
+                        ForEach(snapshots.filter { output == nil || (!planning && $0.role != "reviewer") }) { snapshot in
                             AgentSnapshotView(snapshot: snapshot)
                         }
                     }
@@ -561,7 +568,10 @@ private struct ProgressDashboard: View {
             .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(15).cardSurface()
-        .onChange(of: model.selectedJobID) { _, _ in reviewSelection = nil }
+        .onChange(of: model.selectedJobID) { _, _ in
+            plannerSelection = nil
+            reviewSelection = nil
+        }
     }
 
     private func duration(_ seconds: TimeInterval) -> String {
@@ -589,6 +599,7 @@ private struct AgentSnapshotView: View {
     private var title: String {
         switch snapshot.role {
         case "planner": "主控规划 · 窗口 \(snapshot.windowIndex ?? 0)"
+        case "plannerDraft": "大纲初读 · 窗口 \(snapshot.windowIndex ?? 0)"
         case "scout": "主控预读 · 片段 \((snapshot.chunkIndex ?? 0) + 1)"
         case "reviewer": "主控评审 · 片段 \((snapshot.chunkIndex ?? 0) + 1)"
         default: snapshot.role
@@ -1407,6 +1418,23 @@ struct SettingsView: View {
                     }
                     Picker("主控思考强度", selection: $model.settings.controllerReasoning) { ForEach(["low", "medium", "high"], id: \.self) { Text($0).tag($0) } }
                 }
+                planningReasoningPicker("大纲初读思考强度", selection: $model.settings.plannerReadReasoning)
+                planningReasoningPicker("大纲合并思考强度", selection: $model.settings.plannerMergeReasoning)
+                switch model.settings.provider {
+                case .lmStudio:
+                    Text("默认沿用主控思考强度。可用档位取决于模型。")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .glmCodingPlan:
+                    Text("GLM 提供开启和关闭思考两档。")
+                        .font(.caption).foregroundStyle(.secondary)
+                case .vllm:
+                    planningBudgetField("初读思考预算（tokens）", value: $model.settings.plannerReadThinkingTokens)
+                        .disabled(model.settings.plannerReadReasoning == .off)
+                    planningBudgetField("合并思考预算（tokens）", value: $model.settings.plannerMergeThinkingTokens)
+                        .disabled(model.settings.plannerMergeReasoning == .off)
+                    Text("档位取决于模型聊天模板。思考预算填 0 时沿用服务端设置，正值需要服务端配置思考预算。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 if model.settings.provider == .vllm {
                     HStack {
                         TextField("规划上下文（tokens）", value: $model.settings.controllerContext, format: .number.grouping(.never))
@@ -1416,7 +1444,7 @@ struct SettingsView: View {
                                 .disabled(model.settings.controllerContext == limit)
                         }
                     }
-                    Text("上下文用于规划切窗和准备新任务分片。思考和正文的生成额度由 vLLM 服务端决定。")
+                    Text("上下文用于规划切窗和准备新任务分片。正文生成额度由 vLLM 服务端决定。")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     let sharedContext = model.settings.modelMode == .single
@@ -1441,7 +1469,7 @@ struct SettingsView: View {
                         Text("\(limit)").tag(limit)
                     }
                 }
-                Text("不同文件的翻译及各片段的审校可并行。提高并发会扩大处理批次，同一文件的翻译和依赖前情的预读仍按顺序执行。")
+                Text("通读大纲的初读、不同文件的翻译及各片段的审校可并行。大纲合并和同一文件的翻译按原文顺序执行。")
                     .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("通过分数") { Stepper("\(model.settings.passScore)", value: $model.settings.passScore, in: 0...100, step: 5) }
                 LabeledContent("最大重试次数") { Stepper("\(model.settings.maxRetries)", value: $model.settings.maxRetries, in: 0...5) }
@@ -1529,6 +1557,31 @@ struct SettingsView: View {
                       contentType: .json, defaultFilename: "CrystalTranslator-settings") { result in
             if case .failure(let error) = result { reportFileError(error) }
         }
+    }
+
+    private func planningReasoningPicker(_ title: String, selection: Binding<PlannerReasoning>) -> some View {
+        let provider = model.settings.provider
+        let supportedSelection = Binding {
+            selection.wrappedValue.supported(by: provider)
+        } set: { selection.wrappedValue = $0 }
+        return Picker(title, selection: supportedSelection) {
+            ForEach(PlannerReasoning.options(for: provider), id: \.self) { effort in
+                switch effort {
+                case .standard: Text(provider == .glmCodingPlan ? "开启" : "默认").tag(effort)
+                case .off: Text("关闭").tag(effort)
+                case .low: Text("低").tag(effort)
+                case .medium: Text("中").tag(effort)
+                case .high: Text("高").tag(effort)
+                }
+            }
+        }
+    }
+
+    private func planningBudgetField(_ title: String, value: Binding<Int>) -> some View {
+        let nonnegative = Binding {
+            value.wrappedValue
+        } set: { value.wrappedValue = max(0, $0) }
+        return TextField(title, value: nonnegative, format: .number.grouping(.never))
     }
 
     @ViewBuilder private func modelField(_ title: String, selection: Binding<String>) -> some View {

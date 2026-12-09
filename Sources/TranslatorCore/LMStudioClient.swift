@@ -246,6 +246,8 @@ public struct LMStudioClient: Sendable {
         maxTokens: Int?,
         contextLength: Int,
         reasoningEffort: String? = nil,
+        plannerReasoning: PlannerReasoning = .standard,
+        thinkingTokenBudget: Int = 0,
         responseSchema: [String: Any]? = nil,
         allowEmptyContent: Bool = false,
         onDelta: (@Sendable (String, String) -> Void)? = nil
@@ -273,19 +275,26 @@ public struct LMStudioClient: Sendable {
             "stream": true
         ]
         if let boundedTokens { body["max_tokens"] = boundedTokens }
+        let planningEffort = plannerReasoning.supported(by: provider)
         let chatPath: String
         switch provider {
         case .lmStudio:
             body["stream_options"] = ["include_usage": true]
-            if let reasoningEffort { body["reasoning_effort"] = reasoningEffort }
+            if planningEffort != .standard {
+                body["reasoning_effort"] = planningEffort.rawValue
+            } else if let reasoningEffort {
+                body["reasoning_effort"] = reasoningEffort
+            }
             if let responseSchema { body["response_format"] = ["type": "json_schema", "json_schema": responseSchema] }
             chatPath = "/v1/chat/completions"
         case .glmCodingPlan:
-            body["thinking"] = ["type": "enabled"]
+            body["thinking"] = ["type": planningEffort == .off ? "disabled" : "enabled"]
             if responseSchema != nil { body["response_format"] = ["type": "json_object"] }
             chatPath = "chat/completions"
         case .vllm:
             body["stream_options"] = ["include_usage": true]
+            if planningEffort != .standard { body["reasoning_effort"] = planningEffort == .off ? "none" : planningEffort.rawValue }
+            if planningEffort != .off && thinkingTokenBudget > 0 { body["thinking_token_budget"] = thinkingTokenBudget }
             if let responseSchema { body["response_format"] = ["type": "json_schema", "json_schema": responseSchema] }
             chatPath = "chat/completions"
         }

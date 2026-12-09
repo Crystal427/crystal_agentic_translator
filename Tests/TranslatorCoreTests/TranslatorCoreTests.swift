@@ -543,7 +543,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
             return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         }
         XCTAssertTrue(bodies.allSatisfy { ($0["model"] as? String) == "served/model" && $0["reasoning_effort"] == nil && $0["thinking"] == nil })
-        XCTAssertTrue(bodies.allSatisfy { $0["max_tokens"] == nil && $0["max_completion_tokens"] == nil })
+        XCTAssertTrue(bodies.allSatisfy { $0["max_tokens"] == nil && $0["max_completion_tokens"] == nil && $0["thinking_token_budget"] == nil })
         let prompts = bodies.compactMap { $0["messages"] as? [[String: String]] }
         for (tag, role): (String, SystemPromptRole) in [("通读原文", .planner), ("预读第", .scout), ("【源文】", .translator), ("审校第", .reviewer)] {
             let matched = prompts.filter { $0.last?["content"]?.contains(tag) == true }
@@ -956,6 +956,142 @@ final class PersistenceAndPipelineTests: XCTestCase {
             })
             XCTAssertTrue(second.first?["content"]?.contains("【上文译文末尾】\n你好。") == true)
         }
+    }
+
+    func testParallelOutlineReadsOutOfOrderAndSynthesizesInSourceOrder() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let releaseFirst = AsyncStream.makeStream(of: Void.self)
+        let base = MockLMStudioTransport { user in
+            guard user.contains("专名译法暂定") else { return nil }
+            let first = user.contains("first.txt")
+            let target = first ? "星灯" : "夜灯"
+            return #"{"title_zh":"测试作品","source_language":"日语","genre":"小说","synopsis":"星灯再次出现。","style":{"narration":"第一人称","tone":"平实","diction":"自然","dialogue":"口语","punctuation":"中文标点"},"characters":[],"terms":[{"source":"星灯","target":"\#(target)","category":"物品","note":""}],"rules":["忠实原文","术语一致","保留段落"]}"#
+        }
+        let transport = ObservedChatTransport(base: base, firstWaveSize: 2) { user in
+            if user.contains("专名译法暂定") && user.contains("first.txt") {
+                for await _ in releaseFirst.stream {}
+            }
+        }
+        let settings = AppSettings(provider: .vllm, concurrentRequests: 2, pauseAfterOverview: true,
+                                   plannerReadReasoning: .low, plannerMergeReasoning: .high,
+                                   plannerReadThinkingTokens: 4_000, plannerMergeThinkingTokens: 18_000)
+        let client = LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport)
+        let pipeline = TranslationPipeline(store: store, client: client)
+        let sources = [
+            SourceDocument(name: "first.txt", text: "星灯を見つけた。"),
+            SourceDocument(name: "second.txt", text: "星灯が消えた。"),
+            SourceDocument(name: "third.txt", text: "月が見えた。")
+        ]
+        let job = try await pipeline.createJob(name: "Plan", sources: sources, series: true, settings: settings)
+        let planned = try await pipeline.run(jobID: job.id, settings: settings) { event in
+            if case .snapshot(_, "大纲初读", let snapshot) = event, snapshot?.windowIndex == 2 {
+                releaseFirst.continuation.finish()
+            }
+        }
+        let peaks = await transport.probe.peak
+        XCTAssertEqual(peaks[.plannerRead], 2)
+        XCTAssertEqual(peaks[.plannerMerge], 1)
+        XCTAssertEqual(planned.status, .awaitingGuide)
+        XCTAssertEqual(planned.plannerCheckpoint?.completedWindows.map(\.fileIndex), [0, 1, 2])
+        XCTAssertEqual(planned.plannerCheckpoint?.pendingDrafts, [:])
+        XCTAssertEqual(planned.guide?.terms.map(\.target), ["星灯"])
+        XCTAssertEqual(planned.controllerTokens, 100)
+
+        let requests = try transport.base.recordedRequests.map { request in
+            try XCTUnwrap(JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])
+        }
+        let prompts = try requests.map { request in
+            let messages = try XCTUnwrap(request["messages"] as? [[String: String]])
+            return try XCTUnwrap(messages.last?["content"])
+        }
+        XCTAssertTrue(prompts[0].contains("second.txt"))
+        XCTAssertTrue(prompts[1].contains("first.txt"))
+        let firstMerge = prompts[2]
+        let earlier = try XCTUnwrap(firstMerge.range(of: "窗口 1 · first.txt"))
+        let later = try XCTUnwrap(firstMerge.range(of: "窗口 2 · second.txt"))
+        XCTAssertLessThan(earlier.lowerBound, later.lowerBound)
+        XCTAssertTrue(firstMerge.contains("星灯が消えた。"))
+        XCTAssertTrue(prompts[4].contains("一段测试故事。"))
+        XCTAssertEqual(requests.compactMap { $0["reasoning_effort"] as? String }, ["low", "low", "high", "low", "high"])
+        XCTAssertEqual(requests.compactMap { $0["thinking_token_budget"] as? Int }, [4_000, 4_000, 18_000, 4_000, 18_000])
+        XCTAssertTrue(requests.allSatisfy { $0["max_tokens"] == nil && $0["max_completion_tokens"] == nil })
+        let exported = SettingsProfileFile(name: "Planner", settings: settings)
+        let decoded = try JSONDecoder().decode(SettingsProfileFile.self, from: JSONEncoder().encode(exported))
+        XCTAssertEqual(decoded.settings, settings)
+    }
+
+    func testPausedParallelOutlineReusesSavedDraftWhenConcurrencyChanges() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let heldRead = AsyncStream.makeStream(of: Void.self)
+        let transport = ObservedChatTransport(firstWaveSize: 2) { user in
+            if user.contains("专名译法暂定") && user.contains("held.txt") {
+                for await _ in heldRead.stream {}
+            }
+        }
+        let settings = AppSettings(provider: .vllm, concurrentRequests: 2, pauseAfterOverview: true)
+        let client = LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport)
+        let pipeline = TranslationPipeline(store: store, client: client)
+        let sources = [SourceDocument(name: "held.txt", text: "Hello."), SourceDocument(name: "saved.txt", text: "Goodbye.")]
+        let job = try await pipeline.createJob(name: "Pause plan", sources: sources, series: true, settings: settings)
+        let paused = try await Task {
+            try await pipeline.run(jobID: job.id, settings: settings) { event in
+                if case .snapshot(_, "大纲初读", let snapshot) = event, snapshot?.windowIndex == 2 {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                }
+            }
+        }.value
+        XCTAssertEqual(paused.status, .paused)
+        let saved = try await store.loadJob(id: job.id)
+        XCTAssertEqual(saved?.plannerCheckpoint?.pendingDrafts?.keys.sorted(), [1])
+        XCTAssertEqual(saved?.plannerCheckpoint?.completedWindows, [])
+        XCTAssertNil(saved?.guide)
+
+        var serial = settings
+        serial.concurrentRequests = 1
+        let resumeTransport = MockLMStudioTransport()
+        let resumeClient = LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: resumeTransport)
+        let resumed = try await TranslationPipeline(store: store, client: resumeClient).run(jobID: job.id, settings: serial)
+        XCTAssertEqual(resumed.status, .awaitingGuide)
+        XCTAssertEqual(resumed.controllerTokens, 80)
+        XCTAssertEqual(resumed.plannerCheckpoint?.completedWindows.map(\.fileIndex), [0, 1])
+        let resumedPrompts = resumeTransport.recordedRequests.compactMap { request -> String? in
+            let body = try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+            return (body?["messages"] as? [[String: String]])?.last?["content"]
+        }
+        XCTAssertEqual(resumedPrompts.filter { $0.contains("专名译法暂定") }.count, 1)
+        XCTAssertTrue(resumedPrompts.first?.contains("held.txt") == true)
+    }
+
+    func testSingleWindowOutlineUsesReadEffortWithoutSynthesis() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport()
+        let settings = AppSettings(provider: .glmCodingPlan, concurrentRequests: 16, pauseAfterOverview: true,
+                                   plannerReadReasoning: .off, plannerMergeReasoning: .standard)
+        let client = LMStudioClient(baseURL: "https://example.test", provider: .glmCodingPlan, transport: transport)
+        let pipeline = TranslationPipeline(store: store, client: client)
+        let job = try await pipeline.createJob(name: "Short", sources: [.init(name: "story.txt", text: "Hello.")],
+                                               series: false, settings: settings)
+        let planned = try await pipeline.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(planned.status, .awaitingGuide)
+        XCTAssertNil(planned.plannerCheckpoint?.pendingDrafts)
+        XCTAssertEqual(transport.recordedRequests.count, 1)
+        let request = try XCTUnwrap(transport.recordedRequests.first)
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])
+        XCTAssertEqual((body["thinking"] as? [String: String])?["type"], "disabled")
+        XCTAssertNil(body["reasoning_effort"])
+        let roundTrip = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertEqual(roundTrip.plannerReadReasoning, .off)
+        XCTAssertEqual(roundTrip.plannerMergeReasoning, .standard)
+        let legacy = try JSONDecoder().decode(AppSettings.self, from: Data(#"{"controllerReasoning":"high"}"#.utf8))
+        XCTAssertEqual(legacy.plannerReadReasoning, .standard)
+        XCTAssertEqual(legacy.plannerMergeReasoning, .standard)
+        XCTAssertEqual(legacy.controllerReasoning, "high")
     }
 
     func testParallelReviewWaitsForPrecedingRetryBeforeCheckingOverlap() async throws {
@@ -1895,13 +2031,15 @@ private final class MockLMStudioTransport: LMStudioTransport, @unchecked Sendabl
     private var scoutRequests = 0
     private let cancelChatWhenUserContains: String?
     private let longScoutMemory: Bool
+    private let responseForPrompt: @Sendable (String) -> String?
 
-    init(initiallyLoaded: [String: (id: String, context: Int)] = [:], chatResponses: [String] = [], cancelChatWhenUserContains: String? = nil, longScoutMemory: Bool = false, chatFinishReasons: [String] = []) {
+    init(initiallyLoaded: [String: (id: String, context: Int)] = [:], chatResponses: [String] = [], cancelChatWhenUserContains: String? = nil, longScoutMemory: Bool = false, chatFinishReasons: [String] = [], responseForPrompt: @escaping @Sendable (String) -> String? = { _ in nil }) {
         loaded = initiallyLoaded
         self.chatResponses = chatResponses
         self.cancelChatWhenUserContains = cancelChatWhenUserContains
         self.longScoutMemory = longScoutMemory
         self.chatFinishReasons = chatFinishReasons
+        self.responseForPrompt = responseForPrompt
     }
 
     func enqueueChatResponses(_ responses: [String]) {
@@ -1956,7 +2094,9 @@ private final class MockLMStudioTransport: LMStudioTransport, @unchecked Sendabl
             return AsyncThrowingStream { continuation in continuation.finish(throwing: CancellationError()) }
         }
         var response: String
-        if user.contains("通读原文") {
+        if let override = responseForPrompt(user) {
+            response = override
+        } else if user.contains("通读原文") || user.contains("按原文顺序合并大纲") {
             response = #"{"title_zh":"测试作品","source_language":"英语","genre":"小说","synopsis":"一段测试故事。","style":{"narration":"第一人称","tone":"平实","diction":"自然","dialogue":"口语","punctuation":"中文标点"},"characters":[],"terms":[],"rules":["忠实原文","术语一致","保留段落"]}"#
         } else if user.contains("预读第") {
             response = ##"{"summary":"主人公打招呼。","new_terms":[],"translation_notes":[],"memory":"# 剧情记忆\n## 主线进展\n- 主人公与人见面。\n## 人物状态\n- 主人公在场。\n## 伏笔与悬念\n- 暂无。\n## 最新进展\n主人公问候对方。"}"##
@@ -1994,7 +2134,7 @@ private final class MockLMStudioTransport: LMStudioTransport, @unchecked Sendabl
 
 private actor ChatConcurrencyProbe {
     enum Stage: String {
-        case scout, translation, review
+        case plannerRead, plannerMerge, scout, translation, review
     }
 
     private var active: [Stage: Int] = [:]
@@ -2021,7 +2161,7 @@ private actor ChatConcurrencyProbe {
 }
 
 private struct ObservedChatTransport: LMStudioTransport {
-    let base = MockLMStudioTransport()
+    var base = MockLMStudioTransport()
     let probe = ChatConcurrencyProbe()
     var firstWaveSize = 1
     var beforeReply: @Sendable (String) async throws -> Void = { _ in }
@@ -2035,7 +2175,11 @@ private struct ObservedChatTransport: LMStudioTransport {
         let messages = body?["messages"] as? [[String: String]]
         let user = messages?.last?["content"] ?? ""
         let stage: ChatConcurrencyProbe.Stage
-        if user.contains("预读第") {
+        if user.contains("专名译法暂定") {
+            stage = .plannerRead
+        } else if user.contains("按原文顺序合并大纲") {
+            stage = .plannerMerge
+        } else if user.contains("预读第") {
             stage = .scout
         } else if user.contains("审校第") {
             stage = .review
@@ -2046,7 +2190,7 @@ private struct ObservedChatTransport: LMStudioTransport {
             let task = Task {
                 await probe.start(stage)
                 do {
-                    if stage != .scout { try await probe.waitForFirstWave(firstWaveSize, stage: stage) }
+                    if stage != .scout && stage != .plannerMerge { try await probe.waitForFirstWave(firstWaveSize, stage: stage) }
                     try await beforeReply(user)
                     for try await event in base.stream(request) { continuation.yield(event) }
                     await probe.finish(stage)

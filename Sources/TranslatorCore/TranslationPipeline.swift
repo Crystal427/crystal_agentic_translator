@@ -231,12 +231,52 @@ public struct TranslationPipeline: Sendable {
         if settings.provider == .vllm { plannerConfiguration.append(client.baseURL) }
         let plannerSystem = settings.systemPrompt(for: .planner)
         if plannerSystem != SystemPromptRole.planner.defaultText { plannerConfiguration.append(plannerSystem) }
+        let readEffort = settings.plannerReadReasoning.supported(by: settings.provider)
+        let mergeEffort = settings.plannerMergeReasoning.supported(by: settings.provider)
+        if readEffort != .standard || mergeEffort != .standard {
+            plannerConfiguration += [readEffort.rawValue, mergeEffort.rawValue]
+        }
+        if settings.provider == .vllm {
+            let readBudget = readEffort == .off ? 0 : max(0, settings.plannerReadThinkingTokens)
+            let mergeBudget = mergeEffort == .off ? 0 : max(0, settings.plannerMergeThinkingTokens)
+            if readBudget > 0 || mergeBudget > 0 { plannerConfiguration += [String(readBudget), String(mergeBudget)] }
+        }
         let configurationDigest = digest(plannerConfiguration.joined(separator: "\u{0}"))
         var checkpoint = job.plannerCheckpoint
         if checkpoint?.sourceDigest != sourceDigest || checkpoint?.configurationDigest != configurationDigest {
             checkpoint = nil
         }
         try await ModelScheduler.prepare(role: "controller", settings: settings, client: client)
+        let plan: TranslationGuide
+        if checkpoint?.pendingDrafts != nil || (checkpoint == nil && settings.requestConcurrency > 1) {
+            let windows = try independentPlannerWindows(for: job, settings: settings)
+            if windows.count > 1 || checkpoint?.pendingDrafts != nil {
+                let state = checkpoint ?? PlannerCheckpoint(
+                    sourceDigest: sourceDigest, configurationDigest: configurationDigest, nextFileIndex: 0,
+                    nextOffset: 0, mergedGuide: .init(), completedWindows: [], pendingDrafts: [:]
+                )
+                plan = try await refineParallelGuide(windows, checkpoint: state, job: &job, settings: settings, onEvent: onEvent)
+            } else {
+                plan = try await refineSequentialGuide(checkpoint, sourceDigest: sourceDigest, configurationDigest: configurationDigest,
+                                                       job: &job, settings: settings, onEvent: onEvent)
+            }
+        } else {
+            plan = try await refineSequentialGuide(checkpoint, sourceDigest: sourceDigest, configurationDigest: configurationDigest,
+                                                   job: &job, settings: settings, onEvent: onEvent)
+        }
+        var finalGuide = plan
+        if finalGuide.sourceLanguage.isEmpty || finalGuide.sourceLanguage == "auto" { finalGuide.sourceLanguage = detectLanguage(allText) }
+        if finalGuide.genre.isEmpty { finalGuide.genre = settings.genre }
+        if finalGuide.titleZh.isEmpty { finalGuide.titleZh = job.name }
+        job.guide = finalGuide
+        job.memory = emptyMemory
+        try await store.save(job)
+    }
+
+    private func refineSequentialGuide(_ resume: PlannerCheckpoint?, sourceDigest: String, configurationDigest: String,
+                                       job: inout TranslationJob, settings: AppSettings,
+                                       onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws -> TranslationGuide {
+        var checkpoint = resume
         var guide = checkpoint?.mergedGuide
         var completedWindows = checkpoint?.completedWindows ?? []
         let firstFile = min(max(0, checkpoint?.nextFileIndex ?? 0), job.sourceFiles.count)
@@ -276,6 +316,8 @@ public struct TranslationPipeline: Sendable {
                     maxTokens: window.outputReservation,
                     contextLength: settings.controllerContext,
                     reasoningEffort: settings.controllerReasoning,
+                    plannerReasoning: settings.plannerReadReasoning,
+                    thinkingTokenBudget: settings.plannerReadThinkingTokens,
                     schema: Schemas.guide,
                     jobID: job.id,
                     role: "主控",
@@ -285,16 +327,7 @@ public struct TranslationPipeline: Sendable {
                 job.totalTokens += parsed.promptTokens + parsed.completionTokens
                 job.controllerTokens += parsed.promptTokens + parsed.completionTokens
                 let updatedGuide = mergeGuide(existing: guide, update: parsed.value, source: window.text, sectionIDs: Set(window.sections.map(\.id)))
-                let evidence = PlannerWindowEvidence(
-                    id: "\(fileIndex):\(window.startOffset)-\(window.endOffset)",
-                    fileIndex: fileIndex,
-                    fileName: file.name,
-                    startOffset: window.startOffset,
-                    endOffset: window.endOffset,
-                    sectionIDs: window.sections.map(\.id),
-                    sourceDigest: digest(window.text)
-                )
-                completedWindows.append(evidence)
+                completedWindows.append(plannerEvidence(window))
                 guide = updatedGuide
                 let nextFile = window.endOffset == characters.count ? fileIndex + 1 : fileIndex
                 let nextOffset = nextFile == fileIndex ? window.endOffset : 0
@@ -317,16 +350,212 @@ public struct TranslationPipeline: Sendable {
                 offset = window.endOffset
             }
         }
-        guard var finalGuide = guide else { throw TranslationPipelineError.missingGuide }
-        if finalGuide.sourceLanguage.isEmpty || finalGuide.sourceLanguage == "auto" { finalGuide.sourceLanguage = detectLanguage(allText) }
-        if finalGuide.genre.isEmpty { finalGuide.genre = settings.genre }
-        if finalGuide.titleZh.isEmpty { finalGuide.titleZh = job.name }
-        job.guide = finalGuide
-        job.memory = emptyMemory
-        try await store.save(job)
+        guard let guide else { throw TranslationPipelineError.missingGuide }
+        return guide
     }
 
-    private func plannerWindow(fileIndex: Int, fileName: String, characters: [Character], startOffset: Int, existing: TranslationGuide?, sections: [DocumentSection], windowIndex: Int, settings: AppSettings) throws -> PlannerWindow {
+    private func independentPlannerWindows(for job: TranslationJob, settings: AppSettings) throws -> [PlannerWindow] {
+        var windows: [PlannerWindow] = []
+        for (fileIndex, file) in job.sourceFiles.enumerated() {
+            let characters = Array(file.text)
+            let sections = (job.sections ?? []).filter { $0.fileIndex == fileIndex }
+            var offset = 0
+            while offset < characters.count {
+                try Task.checkCancellation()
+                let window = try plannerWindow(fileIndex: fileIndex, fileName: file.name, characters: characters,
+                                               startOffset: offset, existing: nil, sections: sections,
+                                               windowIndex: windows.count + 1, settings: settings, independent: true)
+                windows.append(window)
+                offset = window.endOffset
+            }
+        }
+        return windows
+    }
+
+    private func refineParallelGuide(_ windows: [PlannerWindow], checkpoint: PlannerCheckpoint,
+                                     job: inout TranslationJob, settings: AppSettings,
+                                     onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws -> TranslationGuide {
+        var state = checkpoint
+        while state.completedWindows.count < windows.count {
+            try Task.checkCancellation()
+            let start = state.completedWindows.count
+            let end = start + min(settings.requestConcurrency, windows.count - start)
+            let batch = start..<end
+            try await readPlannerBatch(batch, windows: windows, state: &state, job: &job, settings: settings, onEvent: onEvent)
+            try await mergePlannerBatch(batch, windows: windows, state: &state, job: &job, settings: settings, onEvent: onEvent)
+        }
+        return state.mergedGuide
+    }
+
+    private func readPlannerBatch(_ batch: Range<Int>, windows: [PlannerWindow], state: inout PlannerCheckpoint,
+                                  job: inout TranslationJob, settings: AppSettings,
+                                  onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws {
+        let jobID = job.id
+        let role = "大纲初读"
+        typealias DraftResult = (index: Int, guide: TranslationGuide, snapshot: AgentOutputSnapshot, tokens: Int)
+        try await withThrowingTaskGroup(of: DraftResult.self) { group in
+            for index in batch where state.pendingDrafts?[index] == nil {
+                let window = windows[index]
+                group.addTask {
+                    try Task.checkCancellation()
+                    onEvent(.activity(jobID: jobID, role: role, action: "通读第 \(index + 1) 个窗口 · \(window.fileName)", chunkIndex: index))
+                    defer { onEvent(.streamFinished(jobID: jobID, role: role, chunkIndex: index)) }
+                    let prompt = PromptBuilder.planner(text: window.text, windowIndex: index + 1, existing: nil, settings: settings,
+                                                       fileName: window.fileName, sections: window.sections, independent: true)
+                    let result = try await requestJSON(
+                        TranslationGuide.self, prompt: prompt, model: settings.effectiveControllerModel,
+                        temperature: settings.controllerTemperature, maxTokens: window.outputReservation,
+                        contextLength: settings.controllerContext, reasoningEffort: settings.controllerReasoning,
+                        plannerReasoning: settings.plannerReadReasoning, thinkingTokenBudget: settings.plannerReadThinkingTokens,
+                        schema: Schemas.guide, jobID: jobID,
+                        role: role, chunkIndex: index, validate: Self.plannerValidationError, onEvent: onEvent
+                    )
+                    let guide = mergeGuide(existing: nil, update: result.value, source: window.text, sectionIDs: Set(window.sections.map(\.id)))
+                    let snapshot = AgentOutputSnapshot(role: "plannerDraft", chunkIndex: index, windowIndex: index + 1,
+                                                       rawJSON: result.rawJSON, structuredJSON: result.structuredJSON)
+                    return (index, guide, snapshot, result.promptTokens + result.completionTokens)
+                }
+            }
+            var failure: Error?
+            while let outcome = await group.nextResult() {
+                switch outcome {
+                case .success(let draft):
+                    state.pendingDrafts?[draft.index] = draft.guide
+                    job.totalTokens += draft.tokens
+                    job.controllerTokens += draft.tokens
+                    job.plannerCheckpoint = state
+                    job.updatedAt = .now
+                    try await store.save(job)
+                    onEvent(.snapshot(jobID: jobID, role: role, chunkOutput: draft.snapshot))
+                case .failure(let error):
+                    if failure == nil { failure = error }
+                    group.cancelAll()
+                }
+            }
+            try Task.checkCancellation()
+            if let failure { throw failure }
+        }
+    }
+
+    private func mergePlannerBatch(_ batch: Range<Int>, windows: [PlannerWindow], state: inout PlannerCheckpoint,
+                                   job: inout TranslationJob, settings: AppSettings,
+                                   onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws {
+        var start = batch.lowerBound
+        while start < batch.upperBound {
+            try Task.checkCancellation()
+            let previous = state.completedWindows.isEmpty ? nil : state.mergedGuide
+            let reservation = windows[start].outputReservation
+            var end = batch.upperBound
+            var selectedPrompt: ChatPrompt?
+            while end > start {
+                let drafts = try (start..<end).map { index in
+                    guard let draft = state.pendingDrafts?[index] else { throw TranslationPipelineError.missingGuide }
+                    return (index: index, fileName: windows[index].fileName, guide: draft)
+                }
+                let evidence = plannerConflictEvidence(previous: previous, drafts: drafts, windows: windows)
+                let detailed = PromptBuilder.plannerMerge(
+                    previous: previous, drafts: drafts, conflictEvidence: evidence, includeDetails: true, settings: settings
+                )
+                let compact = PromptBuilder.plannerMerge(previous: previous, drafts: drafts, includeDetails: false, settings: settings)
+                selectedPrompt = [detailed, compact].first {
+                    plannerPromptFits($0, reservation: reservation, context: settings.controllerContext)
+                }
+                if selectedPrompt != nil { break }
+                end -= 1
+            }
+            guard let prompt = selectedPrompt else { throw TranslationPipelineError.plannerContextExceeded }
+            let jobID = job.id
+            onEvent(.activity(jobID: jobID, role: "主控", action: "按原文顺序合并大纲 · 窗口 \(start + 1)–\(end)"))
+            let result = try await requestJSON(
+                TranslationGuide.self, prompt: prompt, model: settings.effectiveControllerModel,
+                temperature: settings.controllerTemperature, maxTokens: reservation,
+                contextLength: settings.controllerContext, reasoningEffort: settings.controllerReasoning,
+                plannerReasoning: settings.plannerMergeReasoning, thinkingTokenBudget: settings.plannerMergeThinkingTokens,
+                schema: Schemas.guide, jobID: jobID,
+                role: "主控", validate: Self.plannerValidationError, onEvent: onEvent
+            )
+            var merged = previous ?? TranslationGuide()
+            for index in start..<end {
+                let window = windows[index]
+                guard let draft = state.pendingDrafts?.removeValue(forKey: index) else { throw TranslationPipelineError.missingGuide }
+                merged = mergeGuide(existing: merged, update: draft, source: window.text, sectionIDs: Set(window.sections.map(\.id)))
+                state.completedWindows.append(plannerEvidence(window))
+            }
+            let synthesis = result.value
+            merged.titleZh = previous?.titleZh ?? synthesis.titleZh
+            merged.sourceLanguage = synthesis.sourceLanguage
+            merged.genre = synthesis.genre
+            merged.synopsis = String(synthesis.synopsis.prefix(300))
+            merged.style = synthesis.style
+            merged.rules = synthesis.rules
+            // Accept cross-window aliases only when the primary name is known and the alias is in the new source.
+            for character in synthesis.characters {
+                guard let index = merged.characters.firstIndex(where: { $0.source == character.source }) else { continue }
+                for alias in character.aliases where !alias.source.isEmpty && !alias.target.isEmpty {
+                    if merged.characters.contains(where: { $0.source == alias.source || $0.aliases.contains(where: { $0.source == alias.source }) }) { continue }
+                    if (start..<end).contains(where: { containsSource(alias.source, in: windows[$0].text) }) {
+                        merged.characters[index].aliases.append(alias)
+                    }
+                }
+            }
+            state.mergedGuide = merged
+            state.nextFileIndex = end < windows.count ? windows[end].fileIndex : job.sourceFiles.count
+            state.nextOffset = end < windows.count ? windows[end].startOffset : 0
+            job.plannerCheckpoint = state
+            job.totalTokens += result.promptTokens + result.completionTokens
+            job.controllerTokens += result.promptTokens + result.completionTokens
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            storeAgentSnapshot(AgentOutputSnapshot(role: "planner", windowIndex: end, rawJSON: result.rawJSON,
+                                                   structuredJSON: String(decoding: try encoder.encode(merged), as: UTF8.self)), in: &job)
+            job.updatedAt = .now
+            try await store.save(job)
+            onEvent(.snapshot(jobID: jobID, role: "主控"))
+            start = end
+        }
+    }
+
+    private func plannerConflictEvidence(previous: TranslationGuide?, drafts: [(index: Int, fileName: String, guide: TranslationGuide)],
+                                         windows: [PlannerWindow]) -> [String] {
+        func names(_ guide: TranslationGuide) -> [(source: String, target: String)] {
+            guide.characters.flatMap { [($0.source, $0.target)] + $0.aliases.map { ($0.source, $0.target) } }
+                + guide.terms.map { ($0.source, $0.target) }
+        }
+        var locked: [String: String] = [:]
+        for name in previous.map(names) ?? [] where !name.target.isEmpty {
+            let key = name.source.lowercased()
+            if locked[key] == nil { locked[key] = name.target }
+        }
+        var evidence: [String] = []
+        for draft in drafts {
+            let text = windows[draft.index].text
+            for name in names(draft.guide) where !name.target.isEmpty {
+                let key = name.source.lowercased()
+                guard let known = locked[key] else {
+                    locked[key] = name.target
+                    continue
+                }
+                guard known != name.target, let span = text.range(of: name.source, options: .caseInsensitive) else { continue }
+                let start = text.index(span.lowerBound, offsetBy: -35, limitedBy: text.startIndex) ?? text.startIndex
+                let end = text.index(span.upperBound, offsetBy: 35, limitedBy: text.endIndex) ?? text.endIndex
+                evidence.append("窗口 \(draft.index + 1) · \(name.source)（已定：\(known)，本次：\(name.target)）\(text[start..<end])")
+                if evidence.count == 8 { return evidence }
+            }
+        }
+        return evidence
+    }
+
+    private func plannerEvidence(_ window: PlannerWindow) -> PlannerWindowEvidence {
+        PlannerWindowEvidence(id: "\(window.fileIndex):\(window.startOffset)-\(window.endOffset)", fileIndex: window.fileIndex,
+                              fileName: window.fileName, startOffset: window.startOffset, endOffset: window.endOffset,
+                              sectionIDs: window.sections.map(\.id), sourceDigest: digest(window.text))
+    }
+
+    private func plannerPromptFits(_ prompt: ChatPrompt, reservation: Int, context: Int) -> Bool {
+        estimateTokens(prompt.system + "\n" + prompt.user) + reservation + 256 <= context
+    }
+
+    private func plannerWindow(fileIndex: Int, fileName: String, characters: [Character], startOffset: Int, existing: TranslationGuide?, sections: [DocumentSection], windowIndex: Int, settings: AppSettings, independent: Bool = false) throws -> PlannerWindow {
         guard settings.controllerContext >= 1_024 else { throw TranslationPipelineError.plannerContextExceeded }
         let outputReservation = min(8_000, max(1_024, settings.controllerContext / 4))
         let remainingCharacters = characters.count - startOffset
@@ -334,7 +563,7 @@ public struct TranslationPipeline: Sendable {
         var windowSections: [DocumentSection] = []
         for _ in 0..<64 {
             windowSections = sections.filter { $0.isExplicit && $0.startOffset < endOffset && $0.endOffset > startOffset }
-            let emptyPrompt = PromptBuilder.planner(text: "", windowIndex: windowIndex, existing: existing, settings: settings, fileName: fileName, sections: windowSections)
+            let emptyPrompt = PromptBuilder.planner(text: "", windowIndex: windowIndex, existing: existing, settings: settings, fileName: fileName, sections: windowSections, independent: independent)
             let fixedTokens = estimateTokens(emptyPrompt.system + "\n" + emptyPrompt.user)
             let sourceBudget = settings.controllerContext - fixedTokens - outputReservation - 512
             if sourceBudget <= 0 {
@@ -354,9 +583,8 @@ public struct TranslationPipeline: Sendable {
         }
         windowSections = sections.filter { $0.isExplicit && $0.startOffset < endOffset && $0.endOffset > startOffset }
         let text = String(characters[startOffset..<endOffset])
-        let prompt = PromptBuilder.planner(text: text, windowIndex: windowIndex, existing: existing, settings: settings, fileName: fileName, sections: windowSections)
-        let promptTokens = estimateTokens(prompt.system + "\n" + prompt.user)
-        guard promptTokens + outputReservation + 256 <= settings.controllerContext else { throw TranslationPipelineError.plannerContextExceeded }
+        let prompt = PromptBuilder.planner(text: text, windowIndex: windowIndex, existing: existing, settings: settings, fileName: fileName, sections: windowSections, independent: independent)
+        guard plannerPromptFits(prompt, reservation: outputReservation, context: settings.controllerContext) else { throw TranslationPipelineError.plannerContextExceeded }
         return PlannerWindow(text: text, fileIndex: fileIndex, fileName: fileName, startOffset: startOffset, endOffset: endOffset, sections: windowSections, outputReservation: outputReservation)
     }
 
@@ -895,6 +1123,8 @@ public struct TranslationPipeline: Sendable {
         maxTokens: Int,
         contextLength: Int,
         reasoningEffort: String,
+        plannerReasoning: PlannerReasoning = .standard,
+        thinkingTokenBudget: Int = 0,
         schema: [String: Any],
         jobID: UUID,
         role: String,
@@ -915,6 +1145,8 @@ public struct TranslationPipeline: Sendable {
                     maxTokens: client.provider == .vllm ? nil : maxTokens,
                     contextLength: contextLength,
                     reasoningEffort: reasoningEffort,
+                    plannerReasoning: plannerReasoning,
+                    thinkingTokenBudget: thinkingTokenBudget,
                     responseSchema: schema,
                     onDelta: streamHandler(jobID: jobID, role: role, chunkIndex: chunkIndex, onEvent: onEvent)
                 )
