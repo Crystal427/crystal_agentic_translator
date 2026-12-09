@@ -661,16 +661,24 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(large.chunks.first?.rawText, source)
     }
 
-    func testSmallVLLMContextAvoidsHundredsOfShortEnglishChunks() async throws {
+    func testSmallVLLMContextBalancesEnglishChunksAndChineseReview() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
-        let settings = AppSettings(provider: .vllm, controllerContext: 8_192)
+        let reviewInstructions = String(repeating: "检查每句译文是否忠于原文。", count: 360)
+        let settings = AppSettings(provider: .vllm, controllerContext: 8_192,
+                                   systemPrompts: [SystemPromptRole.reviewer.rawValue: reviewInstructions])
         let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm))
         let source = String(repeating: "She walked through the garden and stopped at the gate. ", count: 3_700).trimmingCharacters(in: .whitespaces)
         let job = try await pipeline.createJob(name: "Garden", sources: [SourceDocument(name: "01.txt", text: source)],
                                                series: false, settings: settings)
-        XCTAssertLessThan(job.chunks.count, 130)
+        XCTAssertLessThan(job.chunks.count, 200)
         XCTAssertEqual(job.chunks.map(\.rawText).joined(), source)
+        let largestChunk = try XCTUnwrap(job.chunks.max { $0.source.count < $1.source.count })
+        let translation = String(repeating: "译", count: largestChunk.source.count)
+        let prompt = PromptBuilder.reviewer(chunk: largestChunk, translation: translation,
+                                            guide: TranslationGuide(), settings: settings, qualityFindings: [])
+        let promptTokens = TranslationTextMetrics.estimatedTokens(prompt.system + prompt.user)
+        XCTAssertLessThan(promptTokens + 768, settings.controllerContext)
     }
 
     func testPlannerRetriesMalformedStructuredResponse() async throws {

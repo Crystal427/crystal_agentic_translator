@@ -65,10 +65,10 @@ public struct TranslationPipeline: Sendable {
             let normalized = TextProcessor.normalize(source.text)
             guard !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let estimatedDensity = Double(estimateTokens(normalized)) / Double(normalized.count)
-            // Size mixed text for its CJK passages and allow for translation into denser text.
+            // Size mixed text for its CJK passages and reserve room for a CJK translation.
             let cjk = normalized.unicodeScalars.contains(where: TranslationTextMetrics.isCJKScript)
             let sourceDensity = max(cjk ? 1 : 0.3, estimatedDensity)
-            let translationDensity = max(0.5, sourceDensity)
+            let translationDensity = max(1, sourceDensity)
             let adjacentLimit = Double(contentBudget / 4) / sourceDensity
             let adjacentCharacters = Int(min(Double(max(0, settings.contextCharacters)), adjacentLimit))
             let remainingBudget = Double(contentBudget) - 2 * Double(adjacentCharacters) * sourceDensity
