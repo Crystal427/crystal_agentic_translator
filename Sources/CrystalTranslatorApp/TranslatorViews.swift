@@ -1367,7 +1367,7 @@ struct SettingsView: View {
                                 .disabled(model.settings.controllerContext == limit)
                         }
                     }
-                    Text("上下文用于规划切窗。思考和正文的生成额度由 vLLM 服务端决定。")
+                    Text("上下文用于规划切窗和准备新任务分片。思考和正文的生成额度由 vLLM 服务端决定。")
                         .font(.caption).foregroundStyle(.secondary)
                 } else {
                     let sharedContext = model.settings.modelMode == .single
@@ -1384,6 +1384,8 @@ struct SettingsView: View {
                 LabeledContent("新任务片段前后文（各）") {
                     Stepper("\(model.settings.contextCharacters.formatted()) 字", value: $model.settings.contextCharacters, in: 0...8_192, step: 128)
                 }
+                Text("片段和前后文会根据模型上下文及剧情记忆预算适当缩短。")
+                    .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("批次大小") { Stepper("\(model.settings.batchSize)", value: $model.settings.batchSize, in: 2...4) }
                 LabeledContent("通过分数") { Stepper("\(model.settings.passScore)", value: $model.settings.passScore, in: 0...100, step: 5) }
                 LabeledContent("最大重试次数") { Stepper("\(model.settings.maxRetries)", value: $model.settings.maxRetries, in: 0...5) }

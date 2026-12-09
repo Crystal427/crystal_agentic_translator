@@ -37,7 +37,7 @@ Tasks explicitly added to the run queue execute serially in FIFO order. A normal
 
 Text normalization preserves source content after normalizing line endings, removing trailing line whitespace, and compressing runs of four or more blank lines to three. UTF-8/UTF-16 BOMs are honored; UTF-8, GB18030, Shift-JIS, and Windows-1252 are fallback decoders. New-task chunk size defaults to 8,192 characters. Short final chunks are retained as produced rather than rebalanced into earlier chunks.
 
-For long novels, Settings allows chunks up to 32,768 characters, up to 8,192 characters of adjacent source text on each side, summaries up to 2,000 characters per chunk, and cumulative plot memory up to 16,384 characters. Chunk size and adjacent source text are set when a job is created. Larger settings use more of the model's token context.
+For long novels, Settings allows chunks up to 32,768 characters, up to 8,192 characters of adjacent source text on each side, summaries up to 2,000 characters per chunk, and cumulative plot memory up to 16,384 characters. New jobs reduce chunk size and adjacent text when the configured context has less room after allowing for memory, prompts, and review.
 
 The controller refines the outline across every source window in order, reserving context for the accumulated guide and model output. Completed windows are checkpointed so interrupted planning can resume. Explicit chapter, numbered-section, and divider markers are retained as source offsets and attached to translation chunks; unmarked prose is not assigned invented section titles.
 

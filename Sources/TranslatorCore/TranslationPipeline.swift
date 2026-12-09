@@ -51,6 +51,15 @@ public struct TranslationPipeline: Sendable {
     }
 
     public func createJob(name: String, sources: [SourceDocument], series: Bool, settings: AppSettings) async throws -> TranslationJob {
+        let modelContext = settings.provider == .vllm ? settings.controllerContext
+            : min(settings.controllerContext, settings.effectiveTranslatorContext)
+        // A review can include both the source and its translation as well as adjacent text.
+        // Budget for both, with space for carryover and instructions.
+        let contextAfterInstructions = max(0, max(0, modelContext) - 4_096)
+        let contextAfterMemory = max(0, contextAfterInstructions - settings.memoryMaxCharacters)
+        let contentBudget = max(0, contextAfterMemory - settings.summaryMaxCharacters)
+        let adjacentCharacters = min(settings.contextCharacters, contentBudget / 4)
+        let chunkCharacters = min(settings.maxChunkCharacters, max(256, contentBudget / 2 - adjacentCharacters))
         var normalizedSources: [SourceDocument] = []
         var chunks: [TranslationChunk] = []
         var documentSections: [DocumentSection] = []
@@ -66,8 +75,8 @@ public struct TranslationPipeline: Sendable {
                 fileIndex: fileIndex,
                 fileName: source.name,
                 text: normalized,
-                maxCharacters: settings.maxChunkCharacters,
-                contextCharacters: settings.contextCharacters
+                maxCharacters: chunkCharacters,
+                contextCharacters: adjacentCharacters
             )
             var sourceOffset = 0
             for var chunk in fileChunks {

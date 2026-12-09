@@ -635,6 +635,32 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(finished.memory.count, 5_000)
     }
 
+    func testLongJapaneseImportSizesChunksForTheConfiguredContext() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: LMStudioClient(baseURL: "http://127.0.0.1:1234"))
+        let source = String(repeating: "夢を見ていた。", count: 4_000)
+        var settings = AppSettings(maxChunkCharacters: 32_768)
+        let compact = try await pipeline.createJob(name: "Compact", sources: [SourceDocument(name: "01.txt", text: source)],
+                                                   series: false, settings: settings)
+        XCTAssertGreaterThan(compact.chunks.count, 1)
+        XCTAssertEqual(compact.chunks.map(\.rawText).joined(), source)
+        let scoutOutputBudget = 3_000 + settings.memoryMaxCharacters * 2
+        for chunk in compact.chunks {
+            let prompt = PromptBuilder.scout(chunk: chunk, index: chunk.index + 1, total: compact.chunks.count,
+                                              guide: TranslationGuide(), memory: String(repeating: "記", count: 2_048), settings: settings)
+            let promptTokens = TranslationTextMetrics.estimatedTokens(prompt.system + prompt.user)
+            XCTAssertLessThan(promptTokens + scoutOutputBudget + 256, settings.controllerContext)
+        }
+
+        settings.provider = .vllm
+        settings.controllerContext = 128_000
+        let large = try await pipeline.createJob(name: "Large", sources: [SourceDocument(name: "01.txt", text: source)],
+                                                 series: false, settings: settings)
+        XCTAssertEqual(large.chunks.count, 1)
+        XCTAssertEqual(large.chunks.first?.rawText, source)
+    }
+
     func testPlannerRetriesMalformedStructuredResponse() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
