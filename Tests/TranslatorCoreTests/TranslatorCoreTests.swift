@@ -965,9 +965,9 @@ final class PersistenceAndPipelineTests: XCTestCase {
             #"{"scores":{"accuracy":10,"completeness":10,"terminology":10,"fluency":10,"style":10},"issues":[],"revision_instructions":[],"verdict":"pass","comment":"通过。"}"#
         ])
         let settings = AppSettings(provider: .vllm, controllerModel: "controller", translatorModel: "translator",
-                                   maxRetries: 1, sentenceAlignedTranslation: true)
+                                   passScore: 100, maxRetries: 1, sentenceAlignedTranslation: true)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
-        let source = SourceDocument(name: "chapter.txt", text: "「行こう！」彼女は言った。\n\n　僕はうなずいた。")
+        let source = SourceDocument(name: "chapter.txt", text: "「行こう！」彼女\nは\n言っ\nた。\n\n　僕はうなずいた。")
         let job = try await pipeline.createJob(name: "Aligned translation", sources: [source], series: false, settings: settings)
         _ = try await pipeline.run(jobID: job.id, settings: settings)
 
@@ -977,6 +977,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(chunk.attempts.count, 2)
         XCTAssertEqual(chunk.attempts.first?.review?.verdict, "revise")
         XCTAssertEqual(chunk.attempts.last?.review?.verdict, "pass")
+        XCTAssertEqual(chunk.reviewScore, 100)
         XCTAssertEqual(chunk.finalTranslation, "「走吧！」她说道。\n\n　我点了点头。")
         XCTAssertEqual(chunk.attempts.last?.sentencePairs?.last, .init(source: "僕はうなずいた。", translation: "我点了点头。"))
 

@@ -947,7 +947,9 @@ public struct TranslationPipeline: Sendable {
             targetLanguage: settings.targetLanguage,
             glossary: PromptBuilder.relevantGlossary(in: chunk.source, guide: guide),
             previousTranslation: previous,
-            finishReason: attempt.finishReason
+            finishReason: attempt.finishReason,
+            // Aligned assembly already places paragraph breaks and removes recognized sentence wraps.
+            checksParagraphLayout: attempt.sentencePairs == nil
         )
         if !report.hardFailures.isEmpty {
             return ChunkReview(review: TranslationQuality.fallbackReview(for: report), snapshot: nil, tokens: 0)

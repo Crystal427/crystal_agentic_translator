@@ -20,7 +20,8 @@ public enum TranslationQuality {
         targetLanguage: String = "简体中文",
         glossary: [GlossaryEntry],
         previousTranslation: String,
-        finishReason: String? = nil
+        finishReason: String? = nil,
+        checksParagraphLayout: Bool = true
     ) -> QualityReport {
         var findings: [QualityFinding] = []
         if translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -53,10 +54,12 @@ public enum TranslationQuality {
                 findings.append(.init(message: String(format: "残留原文字符比例过高（%.1f%%）", foreignRatio * 100), hard: true))
             }
         }
-        let sourceParagraphs = paragraphCount(source)
-        let translatedParagraphs = paragraphCount(translation)
-        if abs(sourceParagraphs - translatedParagraphs) > max(2, Int(Double(sourceParagraphs) * 0.15)) {
-            findings.append(.init(message: "段落数不一致：原文\(sourceParagraphs)段，译文\(translatedParagraphs)段", penalty: 5))
+        if checksParagraphLayout {
+            let sourceParagraphs = paragraphCount(source)
+            let translatedParagraphs = paragraphCount(translation)
+            if abs(sourceParagraphs - translatedParagraphs) > max(2, Int(Double(sourceParagraphs) * 0.15)) {
+                findings.append(.init(message: "段落数不一致：原文\(sourceParagraphs)段，译文\(translatedParagraphs)段", penalty: 5))
+            }
         }
         var missingTerms = 0
         for entry in glossary where containsTerm(entry.source, in: source) && !translation.localizedCaseInsensitiveContains(entry.target) {
