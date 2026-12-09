@@ -50,6 +50,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var concurrentRequests: Int
     public var passScore: Int
     public var maxRetries: Int
+    public var sentenceAlignedTranslation: Bool
     public var overviewMaxWindows: Int
     public var pauseAfterOverview: Bool
     public var memoryMaxCharacters: Int
@@ -91,7 +92,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         plannerReadReasoning: PlannerReasoning = .standard,
         plannerMergeReasoning: PlannerReasoning = .standard,
         plannerReadThinkingTokens: Int = 0,
-        plannerMergeThinkingTokens: Int = 0
+        plannerMergeThinkingTokens: Int = 0,
+        sentenceAlignedTranslation: Bool = false
     ) {
         self.provider = provider
         self.baseURL = baseURL
@@ -110,6 +112,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.concurrentRequests = Self.clampConcurrency(concurrentRequests)
         self.passScore = min(100, max(0, passScore))
         self.maxRetries = max(0, maxRetries)
+        self.sentenceAlignedTranslation = sentenceAlignedTranslation
         self.overviewMaxWindows = max(1, overviewMaxWindows)
         self.pauseAfterOverview = pauseAfterOverview
         self.memoryMaxCharacters = min(max(memoryMaxCharacters, Self.plotMemoryCharacterRange.lowerBound),
@@ -143,6 +146,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case plannerReadReasoning, plannerMergeReasoning
         case plannerReadThinkingTokens, plannerMergeThinkingTokens
         case reasoningByModel
+        case sentenceAlignedTranslation
     }
 
     public init(from decoder: Decoder) throws {
@@ -179,7 +183,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
             plannerReadReasoning: try container.decodeIfPresent(PlannerReasoning.self, forKey: .plannerReadReasoning) ?? .standard,
             plannerMergeReasoning: try container.decodeIfPresent(PlannerReasoning.self, forKey: .plannerMergeReasoning) ?? .standard,
             plannerReadThinkingTokens: try container.decodeIfPresent(Int.self, forKey: .plannerReadThinkingTokens) ?? 0,
-            plannerMergeThinkingTokens: try container.decodeIfPresent(Int.self, forKey: .plannerMergeThinkingTokens) ?? 0
+            plannerMergeThinkingTokens: try container.decodeIfPresent(Int.self, forKey: .plannerMergeThinkingTokens) ?? 0,
+            sentenceAlignedTranslation: try container.decodeIfPresent(Bool.self, forKey: .sentenceAlignedTranslation) ?? false
         )
         if let stored = try container.decodeIfPresent([String: ModelReasoningSettings].self, forKey: .reasoningByModel) {
             reasoningByModel = stored
@@ -207,6 +212,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(concurrentRequests, forKey: .concurrentRequests)
         try container.encode(passScore, forKey: .passScore)
         try container.encode(maxRetries, forKey: .maxRetries)
+        try container.encode(sentenceAlignedTranslation, forKey: .sentenceAlignedTranslation)
         try container.encode(overviewMaxWindows, forKey: .overviewMaxWindows)
         try container.encode(pauseAfterOverview, forKey: .pauseAfterOverview)
         try container.encode(memoryMaxCharacters, forKey: .memoryMaxCharacters)
@@ -677,6 +683,7 @@ public enum TranslationAttemptOrigin: String, Codable, Equatable, Sendable {
 public struct TranslationAttempt: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var translation: String
+    var sentencePairs: [SentenceTranslationPair]?
     public var review: TranslationReview?
     public var origin: TranslationAttemptOrigin?
     public var automaticChecks: [QualityFinding]?

@@ -909,6 +909,83 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertGreaterThan(finished.translatorTokens, 0)
     }
 
+    func testAlignedSentencePlanValidatesIDsAndRestoresLayout() throws {
+        let source = "　「行こう！」彼女は言った。\r\n\r\n\t僕はうなずいた。\n　星空\n"
+        let plan = AlignedSentencePlan(source: source, language: "日语")
+        XCTAssertEqual(plan.sentences.map(\.source), ["「行こう！」", "彼女は言った。", "僕はうなずいた。", "星空"])
+        XCTAssertEqual(plan.batches(maxCharacters: 8).flatMap { $0.map(\.id) }, [1, 2, 3, 4])
+
+        typealias Response = AlignedSentencePlan.Response
+        let response = Response(sentences: [
+            .init(id: 4, translation: "星空"), .init(id: 2, translation: "她说道。"),
+            .init(id: 3, translation: "我点了点头。"), .init(id: 1, translation: "「走吧！」")
+        ])
+        XCTAssertNil(AlignedSentencePlan.validationError(for: response, expected: plan.sentences))
+        XCTAssertEqual(plan.assemble(response).text, "　「走吧！」她说道。\r\n\r\n\t我点了点头。\n　星空\n")
+        let invalidEntries: [Response.Entry] = [
+            .init(id: 4, translation: "重复的编号"), .init(id: 5, translation: "不存在的编号"),
+            .init(id: 1, translation: " "), .init(id: 1, translation: "句内\n换行")
+        ]
+        for entry in invalidEntries {
+            let invalid = Response(sentences: [entry] + response.sentences.dropLast())
+            XCTAssertNotNil(AlignedSentencePlan.validationError(for: invalid, expected: plan.sentences))
+        }
+        XCTAssertNotNil(AlignedSentencePlan.validationError(for: .init(sentences: []), expected: plan.sentences))
+
+        let legacy = try JSONDecoder().decode(AppSettings.self, from: Data("{}".utf8))
+        XCTAssertFalse(legacy.sentenceAlignedTranslation)
+        let settings = AppSettings(sentenceAlignedTranslation: true)
+        let restored = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertTrue(restored.sentenceAlignedTranslation)
+    }
+
+    func testSentenceAlignedTranslationRetriesInvalidIDsAndReviewsNumberedPairs() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport(chatResponses: [
+            plannerTestJSON(plannerTestGuide()),
+            #"{"summary":"出发。","new_terms":[],"translation_notes":[],"memory":"她提议出发。"}"#,
+            #"{"sentences":[{"id":1,"translation":"「走吧！」"},{"id":2,"translation":"她说道。"}]}"#,
+            #"{"sentences":[{"id":1,"translation":"「走吧！」"},{"id":2,"translation":"她说道。"},{"id":2,"translation":"点头。"}]}"#,
+            #"{"sentences":[{"id":3,"translation":"点了点头。"},{"id":2,"translation":"她说道。"},{"id":1,"translation":"「走吧！」"}]}"#,
+            #"{"scores":{"accuracy":6,"completeness":6,"terminology":10,"fluency":8,"style":8},"issues":[],"revision_instructions":["第3句补回第一人称"],"verdict":"revise","comment":"第3句漏译主语。"}"#,
+            #"{"sentences":[{"id":1,"translation":"「走吧！」"},{"id":2,"translation":"她说道。"},{"id":3,"translation":"我点了点头。"}]}"#,
+            #"{"scores":{"accuracy":10,"completeness":10,"terminology":10,"fluency":10,"style":10},"issues":[],"revision_instructions":[],"verdict":"pass","comment":"通过。"}"#
+        ])
+        let settings = AppSettings(provider: .vllm, controllerModel: "controller", translatorModel: "translator",
+                                   maxRetries: 1, sentenceAlignedTranslation: true)
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+        let source = SourceDocument(name: "chapter.txt", text: "「行こう！」彼女は言った。\n\n　僕はうなずいた。")
+        let job = try await pipeline.createJob(name: "Aligned translation", sources: [source], series: false, settings: settings)
+        _ = try await pipeline.run(jobID: job.id, settings: settings)
+
+        let persisted = try await store.loadJob(id: job.id)
+        let chunk = try XCTUnwrap(persisted?.chunks.first)
+        XCTAssertEqual(persisted?.status, .completed)
+        XCTAssertEqual(chunk.attempts.count, 2)
+        XCTAssertEqual(chunk.attempts.first?.review?.verdict, "revise")
+        XCTAssertEqual(chunk.attempts.last?.review?.verdict, "pass")
+        XCTAssertEqual(chunk.finalTranslation, "「走吧！」她说道。\n\n　我点了点头。")
+        XCTAssertEqual(chunk.attempts.last?.sentencePairs?.last, .init(source: "僕はうなずいた。", translation: "我点了点头。"))
+
+        let bodies = transport.recordedRequests.compactMap { request in
+            try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        }
+        let translatorBodies = bodies.filter { $0["model"] as? String == "translator" }
+        XCTAssertEqual(translatorBodies.count, 4)
+        for body in translatorBodies {
+            let format = body["response_format"] as? [String: Any]
+            XCTAssertEqual((format?["json_schema"] as? [String: Any])?["name"] as? String, "aligned_translation")
+            XCTAssertNil(body["max_tokens"])
+        }
+        let userPrompts = bodies.compactMap { ($0["messages"] as? [[String: String]])?.last?["content"] }
+        XCTAssertTrue(userPrompts.contains { $0.contains("缺少句子编号 3") })
+        XCTAssertTrue(userPrompts.contains { $0.contains("句子编号 2 重复") })
+        XCTAssertTrue(userPrompts.contains { $0.contains("修订要求：第3句补回第一人称") })
+        XCTAssertEqual(userPrompts.filter { $0.contains("【逐句对照】") && $0.contains("僕はうなずいた。") }.count, 2)
+    }
+
     func testPassingRetryBecomesFinalEvenWhenRejectedDraftScoredHigher() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

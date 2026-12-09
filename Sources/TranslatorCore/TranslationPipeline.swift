@@ -6,6 +6,7 @@ public enum TranslationPipelineError: Error, LocalizedError {
     case noSourceText
     case missingGuide
     case plannerContextExceeded
+    case invalidStructuredOutput(String)
 
     public var errorDescription: String? {
         switch self {
@@ -13,6 +14,7 @@ public enum TranslationPipelineError: Error, LocalizedError {
         case .noSourceText: return "Add at least one non-empty text file."
         case .missingGuide: return "The outline could not be generated. Check the controller model and try again."
         case .plannerContextExceeded: return "The accumulated translation guide leaves no safe context for the next planning window. Reduce the guide or increase the controller context."
+        case .invalidStructuredOutput(let reason): return "模型输出未通过结构校验：\(reason)"
         }
     }
 }
@@ -72,7 +74,17 @@ public struct TranslationPipeline: Sendable {
             let adjacentLimit = Double(contentBudget / 4) / sourceDensity
             let adjacentCharacters = Int(min(Double(max(0, settings.contextCharacters)), adjacentLimit))
             let remainingBudget = Double(contentBudget) - 2 * Double(adjacentCharacters) * sourceDensity
-            let chunkLimit = max(256, remainingBudget / (sourceDensity + translationDensity))
+            let alignmentDensity: Double
+            if settings.sentenceAlignedTranslation {
+                let sentenceEstimate = normalized.reduce(into: 1) { count, character in
+                    if character.isNewline || "。！？.!?".contains(character) { count += 1 }
+                }
+                // The numbered review prompt carries the source, the translation and keys for each pair.
+                alignmentDensity = 24 * Double(sentenceEstimate) / Double(normalized.count)
+            } else {
+                alignmentDensity = 0
+            }
+            let chunkLimit = max(256, remainingBudget / (sourceDensity + translationDensity + alignmentDensity))
             let chunkCharacters = chunkLimit < Double(settings.maxChunkCharacters) ? Int(chunkLimit) : settings.maxChunkCharacters
             let document = SourceDocument(id: source.id, name: source.name, text: normalized)
             normalizedSources.append(document)
@@ -790,8 +802,19 @@ public struct TranslationPipeline: Sendable {
         onEvent(.activity(jobID: jobID, role: role, action: "翻译第 \(chunk.index + 1)/\(total) 个片段（第\(attemptNumber)次）", chunkIndex: chunk.index))
         defer { onEvent(.streamFinished(jobID: jobID, role: role, chunkIndex: chunk.index)) }
 
-        if attemptNumber >= 3, chunk.latestAttempt?.review?.automaticChecks.contains(where: \.hard) == true, chunk.source.count > 2_500 {
+        let splitForRetry = attemptNumber >= 3
+            && chunk.latestAttempt?.review?.automaticChecks.contains(where: \.hard) == true
+            && chunk.source.count > 2_500
+        if splitForRetry {
             onEvent(.log(jobID: jobID, message: "第\(chunk.index + 1)段连续出现硬伤，降级为约2500字分段翻译"))
+        }
+        if settings.sentenceAlignedTranslation {
+            return try await translateAlignedChunk(
+                chunk, previous: previous, guide: guide, settings: settings, temperature: temperature,
+                maxBatchCharacters: splitForRetry ? 2_500 : nil, revisions: revisions, jobID: jobID, onEvent: onEvent
+            )
+        }
+        if splitForRetry {
             let result = try await translateInParts(chunk, guide: guide, previousTranslation: previous, settings: settings,
                                                     jobID: jobID, revisionInstructions: revisions, onEvent: onEvent)
             return ChunkTranslation(attempt: TranslationAttempt(translation: result.text, temperature: temperature, finishReason: result.finishReason),
@@ -812,6 +835,47 @@ public struct TranslationPipeline: Sendable {
         let attempt = TranslationAttempt(translation: response.content.trimmingCharacters(in: .whitespacesAndNewlines),
                                          temperature: temperature, finishReason: response.finishReason)
         return ChunkTranslation(attempt: attempt, tokens: response.promptTokens + response.completionTokens)
+    }
+
+    private func translateAlignedChunk(
+        _ chunk: TranslationChunk, previous: String, guide: TranslationGuide, settings: AppSettings, temperature: Double,
+        maxBatchCharacters: Int?, revisions: [String], jobID: UUID, onEvent: @escaping @Sendable (PipelineEvent) -> Void
+    ) async throws -> ChunkTranslation {
+        let plan = AlignedSentencePlan(source: chunk.source, language: settings.sourceLanguage == "auto" ? guide.sourceLanguage : settings.sourceLanguage)
+        guard !plan.sentences.isEmpty else { throw TranslationPipelineError.noSourceText }
+        let batches = plan.batches(maxCharacters: maxBatchCharacters)
+        var entries: [AlignedSentencePlan.Response.Entry] = []
+        var tokens = 0
+        var previousTranslation = previous
+        for (index, sentences) in batches.enumerated() {
+            try Task.checkCancellation()
+            var context = chunk
+            if index > 0 {
+                context.previousTail = String(batches[index - 1].map(\.source).joined().suffix(settings.contextCharacters))
+            }
+            if index + 1 < batches.count {
+                context.nextHead = String(batches[index + 1].map(\.source).joined().prefix(settings.contextCharacters))
+            }
+            context.source = sentences.map(\.source).joined(separator: "\n")
+            let prompt = PromptBuilder.translator(
+                chunk: context, previousTranslation: previousTranslation, guide: guide, settings: settings,
+                revisionInstructions: revisions, alignedSentences: sentences
+            )
+            let response = try await requestJSON(
+                AlignedSentencePlan.Response.self, prompt: prompt, model: settings.effectiveTranslatorModel,
+                temperature: temperature, maxTokens: TranslationOutputBudget.maxTokens(source: context.source, provider: settings.provider) + 16 * sentences.count,
+                contextLength: settings.effectiveTranslatorContext, reasoningEffort: "none", plannerReasoning: settings.translatorModelReasoning,
+                schema: Schemas.alignedTranslation(sentenceCount: sentences.count), jobID: jobID, role: "翻译模型",
+                chunkIndex: chunk.index, validate: { AlignedSentencePlan.validationError(for: $0, expected: sentences) }, onEvent: onEvent
+            )
+            entries.append(contentsOf: response.value.sentences)
+            previousTranslation = response.value.sentences.max { $0.id < $1.id }?.translation ?? previousTranslation
+            tokens += response.promptTokens + response.completionTokens
+        }
+        let result = plan.assemble(.init(sentences: entries))
+        var attempt = TranslationAttempt(translation: result.text, temperature: temperature)
+        attempt.sentencePairs = result.pairs
+        return ChunkTranslation(attempt: attempt, tokens: tokens)
     }
 
     private struct ChunkReview: Sendable {
@@ -889,7 +953,7 @@ public struct TranslationPipeline: Sendable {
             return ChunkReview(review: TranslationQuality.fallbackReview(for: report), snapshot: nil, tokens: 0)
         }
         let prompt = PromptBuilder.reviewer(chunk: chunk, translation: attempt.translation, guide: guide,
-                                            settings: settings, qualityFindings: report.findings)
+                                            settings: settings, qualityFindings: report.findings, sentencePairs: attempt.sentencePairs)
         do {
             let parsed = try await requestJSON(
                 ReviewerResponse.self,
@@ -1284,9 +1348,10 @@ public struct TranslationPipeline: Sendable {
                 do {
                     let value = try decode(type, response.content)
                     if let validationError = validate?(value) {
-                        lastError = LMStudioError.invalidResponse
+                        lastError = TranslationPipelineError.invalidStructuredOutput(validationError)
                         if attempt < 2 {
-                            retryPrompt.user += "\n上一次 JSON 虽然语法可解析，但内容不符合规划要求：\(validationError)请修正后重新输出完整 JSON。"
+                            retryPrompt.user += "\n上一次 JSON 虽然语法可解析，但内容不符合要求：\(validationError)请修正后重新输出完整 JSON。"
+                            if client.provider == .vllm && response.finishReason == "length" { effort = .off }
                             onEvent(.streamReset(jobID: jobID, role: role, chunkIndex: chunkIndex))
                         }
                         continue
@@ -1353,6 +1418,15 @@ public struct TranslationPipeline: Sendable {
 }
 
 private enum Schemas {
+    static func alignedTranslation(sentenceCount: Int) -> [String: Any] {
+        ["name": "aligned_translation", "strict": true,
+         "schema": ["type": "object", "properties": [
+            "sentences": ["type": "array", "minItems": sentenceCount, "maxItems": sentenceCount,
+                          "items": ["type": "object", "properties": ["id": ["type": "integer"], "translation": string],
+                                    "required": ["id", "translation"], "additionalProperties": false]]
+         ], "required": ["sentences"], "additionalProperties": false]]
+    }
+
     static let guide: [String: Any] = [
         "name": "translation_guide",
         "strict": true,

@@ -159,6 +159,12 @@ public enum PromptBuilder {
     }
 
     public static func translator(chunk: TranslationChunk, previousTranslation: String, guide: TranslationGuide, settings: AppSettings, revisionInstructions: [String]) -> ChatPrompt {
+        translator(chunk: chunk, previousTranslation: previousTranslation, guide: guide, settings: settings,
+                   revisionInstructions: revisionInstructions, alignedSentences: nil)
+    }
+
+    static func translator(chunk: TranslationChunk, previousTranslation: String, guide: TranslationGuide, settings: AppSettings,
+                           revisionInstructions: [String], alignedSentences: [AlignedSentencePlan.Sentence]?) -> ChatPrompt {
         let style = guide.style
         let related = relevantGlossary(in: chunk.source, guide: guide)
         let people = guide.characters.filter { person in
@@ -169,6 +175,13 @@ public enum PromptBuilder {
         let rules = guide.rules.map { "【注意】\($0)" }.joined(separator: "\n")
         let notes = chunk.translationNotes.map { "【注意】\($0)" }.joined(separator: "\n")
         let revisions = revisionInstructions.map { "【注意】修订要求：\($0)" }.joined(separator: "\n")
+        let source = alignedSentences.map { json($0) } ?? chunk.source
+        let layout = alignedSentences == nil
+            ? "保留源文的分段与换行，逐段翻译，不得合并、遗漏或增添段落"
+            : "把所有编号的原句连起来理解。每个 id 各译一次，不得将内容移到其他 id，不得合并、遗漏或新增条目。句内标点按译文语言处理，引号跟随其所在的原句。译文条目内不换行。"
+        let output = alignedSentences == nil
+            ? "只输出译文，不要有任何额外说明。"
+            : #"只输出 JSON 对象，格式为 {"sentences":[{"id":1,"translation":"对应译句"}]}。id 使用原文编号，translation 只包含该句译文。"#
         let system = """
         \(settings.systemPrompt(for: .translator))
         【作品】\(guide.titleZh)｜\(guide.genre)
@@ -188,11 +201,11 @@ public enum PromptBuilder {
         【来源小节】\(chunk.sectionTitle?.isEmpty == false ? chunk.sectionTitle! : "未标记")
 
         【源文】
-        \(chunk.source)
+        \(source)
 
         【约束要求】
         1. 【硬性要求】专名/术语对照: \(terms.isEmpty ? "无" : terms)
-        2. 【硬性要求】保留源文的分段与换行，逐段翻译，不得合并、遗漏或增添段落
+        2. 【硬性要求】\(layout)
         3. 【硬性要求】只翻译【源文】中的内容，不得翻译或输出背景资料、上文、下文中的内容
         4. 【注意】文风：\(style.tone)；\(style.narration)；\(style.diction)
         5. 【注意】对话：\(style.dialogue)
@@ -202,12 +215,21 @@ public enum PromptBuilder {
         \(notes)
         【注意】\(settings.extraInstructions)
         \(revisions)
-        只输出译文，不要有任何额外说明。
+        \(output)
         """
-        return ChatPrompt(system: system, user: user)
+        return ChatPrompt(
+            system: alignedSentences == nil ? system : system + "\n【输出格式】每个原句的译文必须放入对应编号的 JSON 条目。",
+            user: user
+        )
     }
 
     public static func reviewer(chunk: TranslationChunk, translation: String, guide: TranslationGuide, settings: AppSettings, qualityFindings: [QualityFinding]) -> ChatPrompt {
+        reviewer(chunk: chunk, translation: translation, guide: guide, settings: settings,
+                 qualityFindings: qualityFindings, sentencePairs: nil)
+    }
+
+    static func reviewer(chunk: TranslationChunk, translation: String, guide: TranslationGuide, settings: AppSettings,
+                         qualityFindings: [QualityFinding], sentencePairs: [SentenceTranslationPair]?) -> ChatPrompt {
         let style = guide.style
         let related = relevantGlossary(in: chunk.source, guide: guide).map { "\($0.source)→\($0.target)" }.joined(separator: "、")
         let people = guide.characters.filter { character in
@@ -215,6 +237,29 @@ public enum PromptBuilder {
         }.prefix(8)
         let voices = people.map { "\($0.source)→\($0.target)（\($0.gender)）：\($0.role)；\($0.voice)" }.joined(separator: "\n")
         let checks = qualityFindings.map { "- \($0.message)" }.joined(separator: "\n")
+        let comparison: String
+        if let sentencePairs {
+            struct NumberedPair: Encodable {
+                let id: Int
+                let source: String
+                let translation: String
+            }
+            let numbered = sentencePairs.enumerated().map { index, pair in
+                NumberedPair(id: index + 1, source: pair.source, translation: pair.translation)
+            }
+            comparison = "【逐句对照】\n" + json(numbered) + "\n按 id 核对每个原句和译句，检查编号内漏译、误译及句间串译，同时结合上下文判断语气和连贯性。修订要求尽可能注明编号。"
+        } else {
+            comparison = """
+            【原文】
+            <<<
+            \(chunk.source)
+            >>>
+            【译文】
+            <<<
+            \(translation)
+            >>>
+            """
+        }
         let user = """
         【任务】审校第 \(chunk.index + 1) 个片段：逐段比对原文，并按评分表评分。目标语言：\(settings.targetLanguage)。不能因为译文流畅就掩盖误译、漏译或越界。
         【文风规范】叙述：\(style.narration)；基调：\(style.tone)；用词：\(style.diction)；对话：\(style.dialogue)；标点：\(style.punctuation)
@@ -223,14 +268,7 @@ public enum PromptBuilder {
         【本片段相关专名】\(related)
         【上文末尾】（属于上一片段，译文不应含其翻译）\(chunk.previousTail)
         【下文开头】（属于下一片段，译文不应含其翻译）\(chunk.nextHead)
-        【原文】
-        <<<
-        \(chunk.source)
-        >>>
-        【译文】
-        <<<
-        \(translation)
-        >>>
+        \(comparison)
         【自动检查发现的问题】\(checks)
         评分表（每项0–10整数）：accuracy忠实度（误译、主语/指代、否定、数字、时间、因果）；completeness完整度（漏译、增译、段落对应、是否越界）；terminology术语（是否严格使用对照表）；fluency流畅度（地道的\(settings.targetLanguage)，无翻译腔、病句或残留外文）；style风格（叙述语气、人物口吻、标点）。10=可直接出版；8=只有不影响理解的小瑕疵；6=有明显问题需要修改；4=问题很多；2及以下=不可用。
         issues 最多8条并按严重程度排序；type 只能是误译、漏译、增译、术语、风格、语病、越界；severity 只能是严重、一般、轻微；source 逐字引用问题原文（不超过60字），translation 引用对应译文（不超过60字，漏译留空），suggestion 给出建议译法或修改方向。

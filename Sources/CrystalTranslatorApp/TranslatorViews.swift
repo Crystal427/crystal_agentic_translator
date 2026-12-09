@@ -1493,6 +1493,9 @@ struct SettingsView: View {
                 LabeledContent("翻译温度") { Slider(value: $model.settings.translatorTemperature, in: 0...(model.settings.provider == .lmStudio ? 0.5 : 1), step: 0.1).frame(maxWidth: 260); Text(model.settings.translatorTemperature.formatted(.number.precision(.fractionLength(1)))) }
             }
             Section("翻译流程") {
+                Toggle("逐句 JSON 翻译", isOn: $model.settings.sentenceAlignedTranslation)
+                Text("按句编号翻译和审校，译文自动恢复原文段落。适用于支持结构化输出的模型。")
+                    .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("新任务片段上限") {
                     Stepper("\(model.settings.maxChunkCharacters.formatted()) 字", value: $model.settings.maxChunkCharacters, in: 2_000...32_768, step: 512)
                 }
