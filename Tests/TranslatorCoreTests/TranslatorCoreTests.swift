@@ -1022,6 +1022,30 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(decoded.settings, settings)
     }
 
+    func testCompactPlannerSynthesisRetainsReadingGuidance() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport { user in
+            guard user.contains("专名译法暂定") else { return nil }
+            var guide = plannerTestGuide()
+            guide.style.dialogue = "保留敬称"
+            guide.rules[0] = "保留信件格式"
+            guide.terms = [.init(source: "星灯", target: "星灯", note: String(repeating: "背景", count: 5_000))]
+            return plannerTestJSON(guide)
+        }
+        let settings = AppSettings(provider: .vllm, controllerContext: 8_192, concurrentRequests: 2, pauseAfterOverview: true)
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+        let sources = [SourceDocument(name: "first.txt", text: "星灯を見つけた。"), SourceDocument(name: "second.txt", text: "星灯が消えた。")]
+        let job = try await pipeline.createJob(name: "Compact", sources: sources, series: true, settings: settings)
+        let planned = try await pipeline.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(planned.status, .awaitingGuide)
+        XCTAssertEqual(planned.guide?.synopsis, "一段测试故事。")
+        XCTAssertEqual(planned.guide?.style.dialogue, "保留敬称")
+        XCTAssertTrue(planned.guide?.rules.contains("保留信件格式") == true)
+        XCTAssertFalse(planned.guide?.rules.contains("忠实原文") == true)
+    }
+
     func testPausedParallelOutlineReusesSavedDraftWhenConcurrencyChanges() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2021,6 +2045,17 @@ private struct APIErrorEchoTransport: LMStudioTransport {
     func stream(_ request: URLRequest) -> AsyncThrowingStream<String, Error> {
         AsyncThrowingStream { continuation in continuation.finish() }
     }
+}
+
+private func plannerTestGuide() -> TranslationGuide {
+    TranslationGuide(titleZh: "测试作品", sourceLanguage: "日语", genre: "小说", synopsis: "初读剧情。",
+                     style: .init(narration: "第一人称", tone: "平实", diction: "自然", dialogue: "口语", punctuation: "中文标点"),
+                     rules: ["保留语气", "术语一致", "保留段落"])
+}
+
+private func plannerTestJSON(_ guide: TranslationGuide) -> String {
+    guard let data = try? JSONEncoder().encode(guide) else { return "{}" }
+    return String(decoding: data, as: UTF8.self)
 }
 
 private final class MockLMStudioTransport: LMStudioTransport, @unchecked Sendable {

@@ -446,7 +446,7 @@ public struct TranslationPipeline: Sendable {
             let previous = state.completedWindows.isEmpty ? nil : state.mergedGuide
             let reservation = windows[start].outputReservation
             var end = batch.upperBound
-            var selectedPrompt: ChatPrompt?
+            var selected: (prompt: ChatPrompt, includesGuidance: Bool)?
             while end > start {
                 let drafts = try (start..<end).map { index in
                     guard let draft = state.pendingDrafts?[index] else { throw TranslationPipelineError.missingGuide }
@@ -457,17 +457,17 @@ public struct TranslationPipeline: Sendable {
                     previous: previous, drafts: drafts, conflictEvidence: evidence, includeDetails: true, settings: settings
                 )
                 let compact = PromptBuilder.plannerMerge(previous: previous, drafts: drafts, includeDetails: false, settings: settings)
-                selectedPrompt = [detailed, compact].first {
-                    plannerPromptFits($0, reservation: reservation, context: settings.controllerContext)
+                selected = [(detailed, true), (compact, false)].first {
+                    plannerPromptFits($0.0, reservation: reservation, context: settings.controllerContext)
                 }
-                if selectedPrompt != nil { break }
+                if selected != nil { break }
                 end -= 1
             }
-            guard let prompt = selectedPrompt else { throw TranslationPipelineError.plannerContextExceeded }
+            guard let selected else { throw TranslationPipelineError.plannerContextExceeded }
             let jobID = job.id
             onEvent(.activity(jobID: jobID, role: "主控", action: "按原文顺序合并大纲 · 窗口 \(start + 1)–\(end)"))
             let result = try await requestJSON(
-                TranslationGuide.self, prompt: prompt, model: settings.effectiveControllerModel,
+                TranslationGuide.self, prompt: selected.prompt, model: settings.effectiveControllerModel,
                 temperature: settings.controllerTemperature, maxTokens: reservation,
                 contextLength: settings.controllerContext, reasoningEffort: settings.controllerReasoning,
                 plannerReasoning: settings.plannerMergeReasoning, thinkingTokenBudget: settings.plannerMergeThinkingTokens,
@@ -486,8 +486,10 @@ public struct TranslationPipeline: Sendable {
             merged.sourceLanguage = synthesis.sourceLanguage
             merged.genre = synthesis.genre
             merged.synopsis = String(synthesis.synopsis.prefix(300))
-            merged.style = synthesis.style
-            merged.rules = synthesis.rules
+            if selected.includesGuidance {
+                merged.style = synthesis.style
+                merged.rules = synthesis.rules
+            }
             // Accept cross-window aliases only when the primary name is known and the alias is in the new source.
             for character in synthesis.characters {
                 guard let index = merged.characters.firstIndex(where: { $0.source == character.source }) else { continue }
