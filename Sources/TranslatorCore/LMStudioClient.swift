@@ -16,11 +16,17 @@ public protocol LMStudioTransport: Sendable {
 }
 
 public struct URLSessionTransport: LMStudioTransport {
+    private static let session: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.httpMaximumConnectionsPerHost = AppSettings.concurrentRequestRange.upperBound
+        return URLSession(configuration: configuration)
+    }()
+
     public init() {}
 
     public func send(_ request: URLRequest) async throws -> HTTPPayload {
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
+            let (data, response) = try await Self.session.data(for: request)
             try Task.checkCancellation()
             return HTTPPayload(data: data, statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0)
         } catch is CancellationError {
@@ -34,7 +40,7 @@ public struct URLSessionTransport: LMStudioTransport {
         AsyncThrowingStream { continuation in
             let task = Task {
                 do {
-                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    let (bytes, response) = try await Self.session.bytes(for: request)
                     let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                     guard (200..<300).contains(code) else {
                         throw LMStudioError.http(status: code, message: "Model provider returned HTTP \(code).")

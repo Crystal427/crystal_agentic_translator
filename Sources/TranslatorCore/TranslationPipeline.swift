@@ -135,7 +135,7 @@ public struct TranslationPipeline: Sendable {
                 try Task.checkCancellation()
                 let pending = job.chunks.indices.filter { ![.done, .flagged].contains(job.chunks[$0].status) }
                 guard !pending.isEmpty else { break }
-                let batch = Array(pending.prefix(settings.batchSize))
+                let batch = Array(pending.prefix(max(settings.batchSize, settings.requestConcurrency)))
                 try await scout(batch: batch, job: &job, settings: settings, onEvent: onEvent)
                 try await translateAndReview(batch: batch, job: &job, settings: settings, onEvent: onEvent)
                 job.updatedAt = .now
@@ -419,147 +419,221 @@ public struct TranslationPipeline: Sendable {
     }
 
     private func translateAndReview(batch: [Int], job: inout TranslationJob, settings: AppSettings, onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws {
-        var remaining = batch.filter { job.chunks[$0].status == .scouted || job.chunks[$0].status == .translated || job.chunks[$0].status == .reviewed }
-        guard !remaining.isEmpty else { return }
+        var remaining = batch.filter { [.scouted, .translated, .reviewed].contains(job.chunks[$0].status) }
         while !remaining.isEmpty {
             try Task.checkCancellation()
-            let requiringTranslation = remaining.filter { job.chunks[$0].explicitRetryPending == true || job.chunks[$0].latestAttempt?.review != nil || job.chunks[$0].attempts.isEmpty }
+            let requiringTranslation = remaining.filter {
+                let chunk = job.chunks[$0]
+                return chunk.explicitRetryPending == true || chunk.latestAttempt?.review != nil || chunk.attempts.isEmpty
+            }
             if !requiringTranslation.isEmpty {
                 try await ModelScheduler.prepare(role: "translator", settings: settings, client: client)
-                for index in requiringTranslation {
-                    try Task.checkCancellation()
-                    let chunk = job.chunks[index]
-                    let cycleStart = min(chunk.attempts.count, max(0, chunk.retryCycleStartIndex ?? 0))
-                    let attemptNumber = max(1, chunk.attempts.count - cycleStart + 1)
-                    let temperature = attemptNumber >= 3 ? 0.3 : settings.translatorTemperature
-                    let revisions = chunk.latestAttempt?.review?.revisionInstructions ?? []
-                    job.chunks[index].status = .translating
-                    try await store.save(job)
-                    onEvent(.activity(jobID: job.id, role: "翻译模型", action: "翻译第 \(chunk.index + 1)/\(job.chunks.count) 个片段（第\(attemptNumber)次）"))
-                    let priorHardFailure = chunk.latestAttempt?.review?.automaticChecks.contains(where: \.hard) == true
-                    let translated: (text: String, finishReason: String?, promptTokens: Int, completionTokens: Int)
-                    if attemptNumber >= 3, priorHardFailure, chunk.source.count > 2_500 {
-                        onEvent(.log(jobID: job.id, message: "第\(chunk.index + 1)段连续出现硬伤，降级为约2500字分段翻译"))
-                        translated = try await translateInParts(chunk, guide: job.guide ?? TranslationGuide(), previousTranslation: previousTranslation(for: chunk, in: job), settings: settings, jobID: job.id, revisionInstructions: revisions, onEvent: onEvent)
-                    } else {
-                        let prompt = PromptBuilder.translator(
-                            chunk: chunk,
-                            previousTranslation: previousTranslation(for: chunk, in: job),
-                            guide: job.guide ?? TranslationGuide(),
-                            settings: settings,
-                            revisionInstructions: revisions
-                        )
-                        let response = try await client.chat(
-                            model: settings.effectiveTranslatorModel,
-                            prompt: prompt,
-                            temperature: temperature,
-                            maxTokens: settings.provider == .vllm ? nil : TranslationOutputBudget.maxTokens(source: chunk.source, provider: settings.provider),
-                            contextLength: settings.effectiveTranslatorContext,
-                            reasoningEffort: "none",
-                            onDelta: streamHandler(jobID: job.id, role: "翻译模型", onEvent: onEvent)
-                        )
-                        translated = (response.content.trimmingCharacters(in: .whitespacesAndNewlines), response.finishReason, response.promptTokens, response.completionTokens)
-                    }
-                    job.totalTokens += translated.promptTokens + translated.completionTokens
-                    job.translatorTokens += translated.promptTokens + translated.completionTokens
-                    job.chunks[index].attempts.append(TranslationAttempt(translation: translated.text, temperature: temperature, finishReason: translated.finishReason))
-                    job.chunks[index].explicitRetryPending = nil
-                    job.chunks[index].status = .translated
-                    job.updatedAt = .now
-                    try await store.save(job)
-                    onEvent(.chunk(jobID: job.id, chunkIndex: chunk.index))
-                }
+                try await translateChunks(requiringTranslation, job: &job, settings: settings, onEvent: onEvent)
             }
-
             try await ModelScheduler.prepare(role: "controller", settings: settings, client: client)
-            var retry: [Int] = []
-            for index in remaining {
+            try await reviewChunks(remaining, job: &job, settings: settings, onEvent: onEvent)
+            remaining = remaining.filter { job.chunks[$0].status == .scouted }
+        }
+    }
+
+    private struct ChunkTranslation: Sendable {
+        let attempt: TranslationAttempt
+        let tokens: Int
+    }
+
+    private func translateChunks(_ indices: [Int], job: inout TranslationJob, settings: AppSettings, onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws {
+        let guide = job.guide ?? TranslationGuide()
+        let jobID = job.id
+        let total = job.chunks.count
+        try await withThrowingTaskGroup(of: (Int, ChunkTranslation).self) { group in
+            var pending = indices
+            var activeFiles: Set<Int> = []
+            while true {
                 try Task.checkCancellation()
-                let chunk = job.chunks[index]
-                guard chunk.latestAttempt?.review == nil else { continue }
-                guard let attemptIndex = chunk.attempts.indices.last else { continue }
-                let attempt = chunk.attempts[attemptIndex]
-                job.chunks[index].status = .reviewing
-                onEvent(.activity(jobID: job.id, role: "审校", action: "评审第 \(chunk.index + 1)/\(job.chunks.count) 个片段"))
-                let previous = previousTranslation(for: chunk, in: job)
-                let guide = job.guide ?? TranslationGuide()
-                let report = TranslationQuality.inspect(
-                    source: chunk.source,
-                    translation: attempt.translation,
-                    sourceLanguage: guide.sourceLanguage,
-                    targetLanguage: settings.targetLanguage,
-                    glossary: PromptBuilder.relevantGlossary(in: chunk.source, guide: guide),
-                    previousTranslation: previous,
-                    finishReason: attempt.finishReason
-                )
-                let review: TranslationReview
-                if !report.hardFailures.isEmpty {
-                    review = TranslationQuality.fallbackReview(for: report)
-                } else {
-                    let prompt = PromptBuilder.reviewer(chunk: chunk, translation: attempt.translation, guide: guide, settings: settings, qualityFindings: report.findings)
-                    do {
-                        let parsed = try await requestJSON(
-                            ReviewerResponse.self,
-                            prompt: prompt,
-                            model: settings.effectiveControllerModel,
-                            temperature: settings.controllerTemperature,
-                            maxTokens: 5_000,
-                            contextLength: settings.controllerContext,
-                            reasoningEffort: settings.controllerReasoning,
-                            schema: Schemas.reviewer,
-                            jobID: job.id,
-                            role: "审校",
-                            onEvent: onEvent
-                        )
-                        job.totalTokens += parsed.promptTokens + parsed.completionTokens
-                        job.controllerTokens += parsed.promptTokens + parsed.completionTokens
-                        let payload = parsed.value
-                        storeAgentSnapshot(AgentOutputSnapshot(role: "reviewer", chunkIndex: chunk.index, rawJSON: parsed.rawJSON, structuredJSON: parsed.structuredJSON), in: &job)
-                        let score = max(0, min(100, payload.scores.weighted - report.penalty))
-                        review = TranslationReview(
-                            scores: payload.scores,
-                            issues: Array(payload.issues.prefix(8)),
-                            revisionInstructions: Array(payload.revisionInstructions.prefix(4)).map { String($0.prefix(60)) },
-                            verdict: payload.verdict,
-                            comment: payload.comment,
-                            automaticChecks: report.findings,
-                            score: score,
-                            modelReviewed: true
-                        )
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        if Task.isCancelled { throw CancellationError() }
-                        review = TranslationQuality.fallbackReview(for: report)
+                let activeBeforeScheduling = activeFiles.count
+                // The next chunk in a file can start once its predecessor's draft is saved.
+                while activeFiles.count < settings.requestConcurrency,
+                      let offset = pending.firstIndex(where: { !activeFiles.contains(job.chunks[$0].fileIndex) }) {
+                    let index = pending.remove(at: offset)
+                    let chunk = job.chunks[index]
+                    let previous = previousTranslation(for: chunk, in: job)
+                    activeFiles.insert(chunk.fileIndex)
+                    job.chunks[index].status = .translating
+                    group.addTask {
+                        let result = try await translateChunk(chunk, previous: previous, guide: guide, total: total,
+                                                              settings: settings, jobID: jobID, onEvent: onEvent)
+                        return (index, result)
                     }
                 }
-                job.chunks[index].attempts[attemptIndex].review = review
-                let cycleStart = min(job.chunks[index].attempts.count, max(0, job.chunks[index].retryCycleStartIndex ?? 0))
-                let passed = report.hardFailures.isEmpty && review.verdict == "pass" && review.score >= settings.passScore
-                if passed {
-                    job.chunks[index].finalTranslation = attempt.translation
-                    job.chunks[index].reviewScore = review.score
-                    job.chunks[index].status = .done
-                    job.chunks[index].needsHumanReview = false
-                } else {
-                    if let best = bestAttempt(for: job.chunks[index], startingAt: cycleStart) {
-                        job.chunks[index].finalTranslation = best.translation
-                        job.chunks[index].reviewScore = best.review?.score
-                    }
-                    if attemptIndex - cycleStart < settings.maxRetries {
-                        job.chunks[index].status = .scouted
-                        retry.append(index)
-                    } else {
-                        job.chunks[index].status = .flagged
-                        job.chunks[index].needsHumanReview = true
-                    }
-                }
+                if activeFiles.count > activeBeforeScheduling { try await store.save(job) }
+                guard let (index, result) = try await group.next() else { break }
+                job.totalTokens += result.tokens
+                job.translatorTokens += result.tokens
+                job.chunks[index].attempts.append(result.attempt)
+                job.chunks[index].explicitRetryPending = nil
+                job.chunks[index].status = .translated
                 job.updatedAt = .now
                 try await store.save(job)
-                onEvent(.snapshot(jobID: job.id, role: "审校"))
-                onEvent(.chunk(jobID: job.id, chunkIndex: chunk.index))
+                activeFiles.remove(job.chunks[index].fileIndex)
+                onEvent(.chunk(jobID: jobID, chunkIndex: job.chunks[index].index))
             }
-            remaining = retry
+        }
+    }
+
+    private func translateChunk(_ chunk: TranslationChunk, previous: String, guide: TranslationGuide, total: Int,
+                                settings: AppSettings, jobID: UUID, onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws -> ChunkTranslation {
+        try Task.checkCancellation()
+        let cycleStart = min(chunk.attempts.count, max(0, chunk.retryCycleStartIndex ?? 0))
+        let attemptNumber = max(1, chunk.attempts.count - cycleStart + 1)
+        let temperature = attemptNumber >= 3 ? 0.3 : settings.translatorTemperature
+        let revisions = chunk.latestAttempt?.review?.revisionInstructions ?? []
+        let role = "翻译模型"
+        onEvent(.activity(jobID: jobID, role: role, action: "翻译第 \(chunk.index + 1)/\(total) 个片段（第\(attemptNumber)次）", chunkIndex: chunk.index))
+        defer { onEvent(.streamFinished(jobID: jobID, role: role, chunkIndex: chunk.index)) }
+
+        if attemptNumber >= 3, chunk.latestAttempt?.review?.automaticChecks.contains(where: \.hard) == true, chunk.source.count > 2_500 {
+            onEvent(.log(jobID: jobID, message: "第\(chunk.index + 1)段连续出现硬伤，降级为约2500字分段翻译"))
+            let result = try await translateInParts(chunk, guide: guide, previousTranslation: previous, settings: settings,
+                                                    jobID: jobID, revisionInstructions: revisions, onEvent: onEvent)
+            return ChunkTranslation(attempt: TranslationAttempt(translation: result.text, temperature: temperature, finishReason: result.finishReason),
+                                    tokens: result.promptTokens + result.completionTokens)
+        }
+        let prompt = PromptBuilder.translator(chunk: chunk, previousTranslation: previous, guide: guide,
+                                              settings: settings, revisionInstructions: revisions)
+        let response = try await client.chat(
+            model: settings.effectiveTranslatorModel,
+            prompt: prompt,
+            temperature: temperature,
+            maxTokens: settings.provider == .vllm ? nil : TranslationOutputBudget.maxTokens(source: chunk.source, provider: settings.provider),
+            contextLength: settings.effectiveTranslatorContext,
+            reasoningEffort: "none",
+            onDelta: streamHandler(jobID: jobID, role: role, chunkIndex: chunk.index, onEvent: onEvent)
+        )
+        let attempt = TranslationAttempt(translation: response.content.trimmingCharacters(in: .whitespacesAndNewlines),
+                                         temperature: temperature, finishReason: response.finishReason)
+        return ChunkTranslation(attempt: attempt, tokens: response.promptTokens + response.completionTokens)
+    }
+
+    private struct ChunkReview: Sendable {
+        let review: TranslationReview
+        let snapshot: AgentOutputSnapshot?
+        let tokens: Int
+    }
+
+    private func reviewChunks(_ indices: [Int], job: inout TranslationJob, settings: AppSettings, onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws {
+        let guide = job.guide ?? TranslationGuide()
+        let jobID = job.id
+        let total = job.chunks.count
+        try await withThrowingTaskGroup(of: (Int, ChunkReview).self) { group in
+            var pending = indices.makeIterator()
+            var active = 0
+            while true {
+                try Task.checkCancellation()
+                while active < settings.requestConcurrency, let index = pending.next() {
+                    let chunk = job.chunks[index]
+                    guard let attempt = chunk.latestAttempt, attempt.review == nil else { continue }
+                    let previous = previousTranslation(for: chunk, in: job)
+                    job.chunks[index].status = .reviewing
+                    group.addTask {
+                        let result = try await reviewChunk(chunk, attempt: attempt, previous: previous, guide: guide,
+                                                           total: total, settings: settings, jobID: jobID, onEvent: onEvent)
+                        return (index, result)
+                    }
+                    active += 1
+                }
+                guard let (index, result) = try await group.next() else { break }
+                active -= 1
+                job.totalTokens += result.tokens
+                job.controllerTokens += result.tokens
+                if let snapshot = result.snapshot { storeAgentSnapshot(snapshot, in: &job) }
+                applyReview(result.review, to: &job.chunks[index], settings: settings)
+                job.updatedAt = .now
+                try await store.save(job)
+                onEvent(.snapshot(jobID: jobID, role: "审校", chunkOutput: result.snapshot))
+                onEvent(.chunk(jobID: jobID, chunkIndex: job.chunks[index].index))
+            }
+        }
+    }
+
+    private func reviewChunk(_ chunk: TranslationChunk, attempt: TranslationAttempt, previous: String, guide: TranslationGuide,
+                             total: Int, settings: AppSettings, jobID: UUID,
+                             onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws -> ChunkReview {
+        try Task.checkCancellation()
+        let role = "审校"
+        onEvent(.activity(jobID: jobID, role: role, action: "评审第 \(chunk.index + 1)/\(total) 个片段", chunkIndex: chunk.index))
+        defer { onEvent(.streamFinished(jobID: jobID, role: role, chunkIndex: chunk.index)) }
+        let report = TranslationQuality.inspect(
+            source: chunk.source,
+            translation: attempt.translation,
+            sourceLanguage: guide.sourceLanguage,
+            targetLanguage: settings.targetLanguage,
+            glossary: PromptBuilder.relevantGlossary(in: chunk.source, guide: guide),
+            previousTranslation: previous,
+            finishReason: attempt.finishReason
+        )
+        if !report.hardFailures.isEmpty {
+            return ChunkReview(review: TranslationQuality.fallbackReview(for: report), snapshot: nil, tokens: 0)
+        }
+        let prompt = PromptBuilder.reviewer(chunk: chunk, translation: attempt.translation, guide: guide,
+                                            settings: settings, qualityFindings: report.findings)
+        do {
+            let parsed = try await requestJSON(
+                ReviewerResponse.self,
+                prompt: prompt,
+                model: settings.effectiveControllerModel,
+                temperature: settings.controllerTemperature,
+                maxTokens: 5_000,
+                contextLength: settings.controllerContext,
+                reasoningEffort: settings.controllerReasoning,
+                schema: Schemas.reviewer,
+                jobID: jobID,
+                role: role,
+                chunkIndex: chunk.index,
+                onEvent: onEvent
+            )
+            let payload = parsed.value
+            let review = TranslationReview(
+                scores: payload.scores,
+                issues: Array(payload.issues.prefix(8)),
+                revisionInstructions: Array(payload.revisionInstructions.prefix(4)).map { String($0.prefix(60)) },
+                verdict: payload.verdict,
+                comment: payload.comment,
+                automaticChecks: report.findings,
+                score: max(0, min(100, payload.scores.weighted - report.penalty)),
+                modelReviewed: true
+            )
+            let snapshot = AgentOutputSnapshot(role: "reviewer", chunkIndex: chunk.index, rawJSON: parsed.rawJSON,
+                                               structuredJSON: parsed.structuredJSON)
+            return ChunkReview(review: review, snapshot: snapshot, tokens: parsed.promptTokens + parsed.completionTokens)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try Task.checkCancellation()
+            return ChunkReview(review: TranslationQuality.fallbackReview(for: report), snapshot: nil, tokens: 0)
+        }
+    }
+
+    private func applyReview(_ review: TranslationReview, to chunk: inout TranslationChunk, settings: AppSettings) {
+        guard let attemptIndex = chunk.attempts.indices.last else { return }
+        chunk.attempts[attemptIndex].review = review
+        let cycleStart = min(chunk.attempts.count, max(0, chunk.retryCycleStartIndex ?? 0))
+        let passed = !review.automaticChecks.contains(where: \.hard) && review.verdict == "pass" && review.score >= settings.passScore
+        if passed {
+            chunk.finalTranslation = chunk.attempts[attemptIndex].translation
+            chunk.reviewScore = review.score
+            chunk.status = .done
+            chunk.needsHumanReview = false
+        } else {
+            if let best = bestAttempt(for: chunk, startingAt: cycleStart) {
+                chunk.finalTranslation = best.translation
+                chunk.reviewScore = best.review?.score
+            }
+            if attemptIndex - cycleStart < settings.maxRetries {
+                chunk.status = .scouted
+            } else {
+                chunk.status = .flagged
+                chunk.needsHumanReview = true
+            }
         }
     }
 
@@ -623,7 +697,7 @@ public struct TranslationPipeline: Sendable {
                 maxTokens: settings.provider == .vllm ? nil : TranslationOutputBudget.maxTokens(source: part.source, provider: settings.provider),
                 contextLength: settings.effectiveTranslatorContext,
                 reasoningEffort: "none",
-                onDelta: streamHandler(jobID: jobID, role: "翻译模型", onEvent: onEvent)
+                onDelta: streamHandler(jobID: jobID, role: "翻译模型", chunkIndex: chunk.index, onEvent: onEvent)
             )
             translatedParts.append(response.content)
             promptTokens += response.promptTokens
@@ -652,8 +726,8 @@ public struct TranslationPipeline: Sendable {
         onEvent(.log(jobID: job.id, message: event))
     }
 
-    private func streamHandler(jobID: UUID, role: String, onEvent: @escaping @Sendable (PipelineEvent) -> Void) -> @Sendable (String, String) -> Void {
-        { kind, text in onEvent(.stream(jobID: jobID, role: role, kind: kind, text: text)) }
+    private func streamHandler(jobID: UUID, role: String, chunkIndex: Int? = nil, onEvent: @escaping @Sendable (PipelineEvent) -> Void) -> @Sendable (String, String) -> Void {
+        { kind, text in onEvent(.stream(jobID: jobID, role: role, kind: kind, text: text, chunkIndex: chunkIndex)) }
     }
 
     private func mergeGuide(existing: TranslationGuide?, update: TranslationGuide, source: String, sectionIDs: Set<String>) -> TranslationGuide {
@@ -791,6 +865,7 @@ public struct TranslationPipeline: Sendable {
         schema: [String: Any],
         jobID: UUID,
         role: String,
+        chunkIndex: Int? = nil,
         validate: ((T) -> String?)? = nil,
         onEvent: @escaping @Sendable (PipelineEvent) -> Void
     ) async throws -> (value: T, promptTokens: Int, completionTokens: Int, rawJSON: String, structuredJSON: String) {
@@ -808,7 +883,7 @@ public struct TranslationPipeline: Sendable {
                     contextLength: contextLength,
                     reasoningEffort: reasoningEffort,
                     responseSchema: schema,
-                    onDelta: streamHandler(jobID: jobID, role: role, onEvent: onEvent)
+                    onDelta: streamHandler(jobID: jobID, role: role, chunkIndex: chunkIndex, onEvent: onEvent)
                 )
                 promptTokens += response.promptTokens
                 completionTokens += response.completionTokens

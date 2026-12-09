@@ -2,6 +2,7 @@ import Foundation
 
 public struct AppSettings: Codable, Equatable, Sendable {
     public static let plotMemoryCharacterRange = 1_024...16_384
+    public static let concurrentRequestRange = 1...16
 
     public var provider: ModelProvider
     public var baseURL: String
@@ -18,6 +19,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var maxChunkCharacters: Int
     public var contextCharacters: Int
     public var batchSize: Int
+    public var concurrentRequests: Int
     public var passScore: Int
     public var maxRetries: Int
     public var overviewMaxWindows: Int
@@ -46,6 +48,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         maxChunkCharacters: Int = 8_192,
         contextCharacters: Int = 512,
         batchSize: Int = 3,
+        concurrentRequests: Int = 1,
         passScore: Int = 80,
         maxRetries: Int = 2,
         overviewMaxWindows: Int = 3,
@@ -73,6 +76,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.maxChunkCharacters = max(256, maxChunkCharacters)
         self.contextCharacters = max(0, contextCharacters)
         self.batchSize = min(4, max(2, batchSize))
+        self.concurrentRequests = Self.clampConcurrency(concurrentRequests)
         self.passScore = min(100, max(0, passScore))
         self.maxRetries = max(0, maxRetries)
         self.overviewMaxWindows = max(1, overviewMaxWindows)
@@ -90,7 +94,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case provider, baseURL, apiToken, controllerModel, translatorModel, modelMode, controllerContext, controllerReasoning
         case controllerTemperature, translatorContext, translatorTemperature, modelStrategy, maxChunkCharacters
-        case contextCharacters, batchSize, passScore, maxRetries, overviewMaxWindows, pauseAfterOverview
+        case contextCharacters, batchSize, concurrentRequests, passScore, maxRetries, overviewMaxWindows, pauseAfterOverview
         case memoryMaxCharacters, summaryMaxCharacters, sourceLanguage, targetLanguage, genre, extraInstructions
         case systemPrompts
     }
@@ -114,6 +118,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
             maxChunkCharacters: try container.decodeIfPresent(Int.self, forKey: .maxChunkCharacters) ?? defaults.maxChunkCharacters,
             contextCharacters: try container.decodeIfPresent(Int.self, forKey: .contextCharacters) ?? defaults.contextCharacters,
             batchSize: try container.decodeIfPresent(Int.self, forKey: .batchSize) ?? defaults.batchSize,
+            concurrentRequests: try container.decodeIfPresent(Int.self, forKey: .concurrentRequests) ?? defaults.concurrentRequests,
             passScore: try container.decodeIfPresent(Int.self, forKey: .passScore) ?? defaults.passScore,
             maxRetries: try container.decodeIfPresent(Int.self, forKey: .maxRetries) ?? defaults.maxRetries,
             overviewMaxWindows: try container.decodeIfPresent(Int.self, forKey: .overviewMaxWindows) ?? defaults.overviewMaxWindows,
@@ -144,6 +149,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(maxChunkCharacters, forKey: .maxChunkCharacters)
         try container.encode(contextCharacters, forKey: .contextCharacters)
         try container.encode(batchSize, forKey: .batchSize)
+        try container.encode(concurrentRequests, forKey: .concurrentRequests)
         try container.encode(passScore, forKey: .passScore)
         try container.encode(maxRetries, forKey: .maxRetries)
         try container.encode(overviewMaxWindows, forKey: .overviewMaxWindows)
@@ -156,9 +162,17 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(extraInstructions, forKey: .extraInstructions)
         if !systemPrompts.isEmpty { try container.encode(systemPrompts, forKey: .systemPrompts) }
     }
+
+    private static func clampConcurrency(_ value: Int) -> Int {
+        min(concurrentRequestRange.upperBound, max(concurrentRequestRange.lowerBound, value))
+    }
 }
 
 public extension AppSettings {
+    var requestConcurrency: Int {
+        Self.clampConcurrency(concurrentRequests)
+    }
+
     var effectiveControllerModel: String {
         provider == .glmCodingPlan ? "glm-5.3-flash" : controllerModel.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -733,9 +747,10 @@ public struct TranslationJob: Codable, Equatable, Identifiable, Sendable {
 
 public enum PipelineEvent: Sendable {
     case status(jobID: UUID, message: String)
-    case activity(jobID: UUID, role: String, action: String)
-    case stream(jobID: UUID, role: String, kind: String, text: String)
-    case snapshot(jobID: UUID, role: String)
+    case activity(jobID: UUID, role: String, action: String, chunkIndex: Int? = nil)
+    case stream(jobID: UUID, role: String, kind: String, text: String, chunkIndex: Int? = nil)
+    case streamFinished(jobID: UUID, role: String, chunkIndex: Int)
+    case snapshot(jobID: UUID, role: String, chunkOutput: AgentOutputSnapshot? = nil)
     case chunk(jobID: UUID, chunkIndex: Int)
     case log(jobID: UUID, message: String)
 }

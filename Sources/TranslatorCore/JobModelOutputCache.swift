@@ -16,13 +16,26 @@ public struct JobModelOutput: Equatable, Sendable {
     }
 }
 
+public struct ChunkModelOutput: Equatable, Identifiable, Sendable {
+    public let id: Int
+    public var reasoning = ""
+    public var content = ""
+    public var isInProgress = true
+    public var snapshot: AgentOutputSnapshot?
+}
+
 public struct JobModelOutputCache: Sendable {
     private var outputs: [UUID: JobModelOutput] = [:]
+    private var chunkOutputsByJob: [UUID: [String: [ChunkModelOutput]]] = [:]
 
     public init() {}
 
     public func output(for jobID: UUID?) -> JobModelOutput {
         jobID.flatMap { outputs[$0] } ?? JobModelOutput()
+    }
+
+    public func chunkOutputs(for jobID: UUID?, role: String) -> [ChunkModelOutput] {
+        jobID.flatMap { chunkOutputsByJob[$0]?[role] } ?? []
     }
 
     public func activity(for jobID: UUID, fallback: String) -> String {
@@ -36,7 +49,18 @@ public struct JobModelOutputCache: Sendable {
         outputs[jobID] = output
     }
 
-    public mutating func begin(jobID: UUID, role: String) {
+    public mutating func begin(jobID: UUID, role: String, chunkIndex: Int? = nil) {
+        if let chunkIndex {
+            var recent = chunkOutputs(for: jobID, role: role)
+            recent.removeAll { $0.id == chunkIndex }
+            if recent.count >= AppSettings.concurrentRequestRange.upperBound,
+               let oldestFinished = recent.firstIndex(where: { !$0.isInProgress }) {
+                recent.remove(at: oldestFinished)
+            }
+            recent.append(ChunkModelOutput(id: chunkIndex))
+            chunkOutputsByJob[jobID, default: [:]][role] = recent
+            return
+        }
         var output = outputs[jobID] ?? JobModelOutput()
         if isController(role) {
             output.controllerReasoning = ""
@@ -48,7 +72,16 @@ public struct JobModelOutputCache: Sendable {
         outputs[jobID] = output
     }
 
-    public mutating func append(jobID: UUID, role: String, kind: String, text: String) {
+    public mutating func append(jobID: UUID, role: String, kind: String, text: String, chunkIndex: Int? = nil) {
+        if let chunkIndex {
+            guard let index = chunkOutputsByJob[jobID]?[role]?.firstIndex(where: { $0.id == chunkIndex }) else { return }
+            if kind == "reasoning" {
+                chunkOutputsByJob[jobID]?[role]?[index].reasoning += text
+            } else {
+                chunkOutputsByJob[jobID]?[role]?[index].content += text
+            }
+            return
+        }
         var output = outputs[jobID] ?? JobModelOutput()
         if isController(role) {
             if kind == "reasoning" {
@@ -68,8 +101,19 @@ public struct JobModelOutputCache: Sendable {
         outputs[jobID] = output
     }
 
+    public mutating func finish(jobID: UUID, role: String, chunkIndex: Int) {
+        guard let index = chunkOutputsByJob[jobID]?[role]?.firstIndex(where: { $0.id == chunkIndex }) else { return }
+        chunkOutputsByJob[jobID]?[role]?[index].isInProgress = false
+    }
+
+    public mutating func setSnapshot(_ snapshot: AgentOutputSnapshot, jobID: UUID, role: String) {
+        guard let index = chunkOutputsByJob[jobID]?[role]?.firstIndex(where: { $0.id == snapshot.chunkIndex }) else { return }
+        chunkOutputsByJob[jobID]?[role]?[index].snapshot = snapshot
+    }
+
     public mutating func remove(jobID: UUID) {
         outputs.removeValue(forKey: jobID)
+        chunkOutputsByJob.removeValue(forKey: jobID)
     }
 
     private func isController(_ role: String) -> Bool {

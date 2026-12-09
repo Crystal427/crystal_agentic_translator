@@ -326,6 +326,8 @@ private struct ChapterDrag: Codable, Transferable {
 
 private struct ProgressDashboard: View {
     @Bindable var model: TranslatorAppModel
+    @State private var translationSelection: Int?
+    @State private var reviewSelection: Int?
     private var job: TranslationJob? { model.selectedJob }
 
     var body: some View {
@@ -384,7 +386,7 @@ private struct ProgressDashboard: View {
                         .padding(16).cardSurface()
                         HStack(alignment: .top, spacing: 16) {
                             controllerPanel
-                            livePanel(title: "翻译模型", symbol: "character.book.closed", text: model.translatorStream, tint: .blue)
+                            translationPanel
                         }
                         HStack(alignment: .top, spacing: 16) {
                             VStack(alignment: .leading, spacing: 8) {
@@ -453,9 +455,36 @@ private struct ProgressDashboard: View {
         Label(title, systemImage: "square.fill").foregroundStyle(color)
     }
 
-    private func livePanel(title: String, symbol: String, text: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: symbol).font(.headline).foregroundStyle(tint)
+    private func selectedOutput(_ outputs: [ChunkModelOutput], selection: Int?) -> ChunkModelOutput? {
+        outputs.first(where: { $0.id == selection }) ?? outputs.last(where: \.isInProgress) ?? outputs.last
+    }
+
+    private func outputPicker(_ title: String, outputs: [ChunkModelOutput], selection: Binding<Int?>) -> some View {
+        let availableSelection = Binding<Int?> {
+            outputs.contains(where: { $0.id == selection.wrappedValue }) ? selection.wrappedValue : nil
+        } set: { selection.wrappedValue = $0 }
+        return Picker(title, selection: availableSelection) {
+            Text("自动").tag(nil as Int?)
+            ForEach(outputs.sorted { $0.id < $1.id }) { output in
+                Text("第 \(output.id + 1) 段\(output.isInProgress ? " · 进行中" : "")").tag(Optional(output.id))
+            }
+        }
+        .labelsHidden()
+        .accessibilityLabel(title)
+    }
+
+    private var translationPanel: some View {
+        let outputs = model.chunkOutputs(role: "翻译模型")
+        let output = selectedOutput(outputs, selection: translationSelection)
+        let text = output?.content ?? model.translatorStream
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("翻译模型", systemImage: "character.book.closed").font(.headline).foregroundStyle(.blue)
+                Spacer()
+                if outputs.count > 1 {
+                    outputPicker("翻译片段", outputs: outputs, selection: $translationSelection)
+                }
+            }
             GeometryReader { geometry in
                 ScrollView(.vertical) {
                     Text(text.isEmpty ? "等待模型输出…" : text)
@@ -473,35 +502,53 @@ private struct ProgressDashboard: View {
             .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(15).cardSurface()
+        .onChange(of: model.selectedJobID) { _, _ in translationSelection = nil }
     }
 
     private var controllerPanel: some View {
         let snapshots = model.selectedJob?.agentOutputSnapshots ?? []
+        let outputs = model.chunkOutputs(role: "审校")
+        let output = model.controllerOutputInProgress && reviewSelection == nil
+            ? nil : selectedOutput(outputs, selection: reviewSelection)
+        let reasoning = output?.reasoning ?? model.controllerReasoning
+        let content = output?.content ?? model.controllerOutput
+        let isInProgress = output?.isInProgress ?? model.controllerOutputInProgress
+        let selectedSnapshot = output?.snapshot
+        let hasSnapshot = output == nil ? !snapshots.isEmpty : selectedSnapshot != nil
         return VStack(alignment: .leading, spacing: 8) {
-            Label("主控 Agent", systemImage: "brain.head.profile").font(.headline).foregroundStyle(.purple)
+            HStack {
+                Label("主控 Agent", systemImage: "brain.head.profile").font(.headline).foregroundStyle(.purple)
+                Spacer()
+                if outputs.count > 1 {
+                    outputPicker("审校片段", outputs: outputs, selection: $reviewSelection)
+                }
+            }
             GeometryReader { geometry in
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 10) {
-                        if snapshots.isEmpty && model.controllerOutput.isEmpty && model.controllerReasoning.isEmpty {
+                        if snapshots.isEmpty && content.isEmpty && reasoning.isEmpty {
                             Text("等待模型输出…").foregroundStyle(.secondary)
                         }
-                        if !model.controllerReasoning.isEmpty {
+                        if !reasoning.isEmpty {
                             DisclosureGroup("查看思考过程") {
-                                Text(model.controllerReasoning).font(.system(.caption, design: .monospaced)).italic().foregroundStyle(.secondary)
+                                Text(reasoning).font(.system(.caption, design: .monospaced)).italic().foregroundStyle(.secondary)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
                             }
                         }
-                        if !model.controllerOutput.isEmpty && (model.controllerOutputInProgress || snapshots.isEmpty) {
-                            DisclosureGroup(model.controllerOutputInProgress ? "实时模型输出" : "未解析的模型输出") {
-                                Text(model.controllerOutput).font(.system(.caption, design: .monospaced))
+                        if !content.isEmpty && (isInProgress || !hasSnapshot) {
+                            DisclosureGroup(isInProgress ? "实时模型输出" : "模型原始输出") {
+                                Text(content).font(.system(.caption, design: .monospaced))
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
                             }
                         }
-                        ForEach(snapshots) { snapshot in AgentSnapshotView(snapshot: snapshot) }
+                        if let selectedSnapshot { AgentSnapshotView(snapshot: selectedSnapshot) }
+                        ForEach(snapshots.filter { selectedSnapshot == nil || $0.role != "reviewer" }) { snapshot in
+                            AgentSnapshotView(snapshot: snapshot)
+                        }
                     }
                     .frame(width: max(0, geometry.size.width - 20), alignment: .leading)
                     .padding(10)
@@ -513,6 +560,7 @@ private struct ProgressDashboard: View {
             .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading).padding(15).cardSurface()
+        .onChange(of: model.selectedJobID) { _, _ in reviewSelection = nil }
     }
 
     private func duration(_ seconds: TimeInterval) -> String {
@@ -1387,6 +1435,13 @@ struct SettingsView: View {
                 Text("片段和前后文会根据模型上下文及剧情记忆预算适当缩短。")
                     .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("批次大小") { Stepper("\(model.settings.batchSize)", value: $model.settings.batchSize, in: 2...4) }
+                Picker("模型请求并发上限", selection: $model.settings.concurrentRequests) {
+                    ForEach(AppSettings.concurrentRequestRange, id: \.self) { limit in
+                        Text("\(limit)").tag(limit)
+                    }
+                }
+                Text("不同文件的翻译及各片段的审校可并行。提高并发会扩大处理批次，同一文件的翻译和依赖前情的预读仍按顺序执行。")
+                    .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("通过分数") { Stepper("\(model.settings.passScore)", value: $model.settings.passScore, in: 0...100, step: 5) }
                 LabeledContent("最大重试次数") { Stepper("\(model.settings.maxRetries)", value: $model.settings.maxRetries, in: 0...5) }
                 LabeledContent("累计剧情记忆上限") {

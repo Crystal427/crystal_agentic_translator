@@ -161,6 +161,26 @@ final class TextProcessingTests: XCTestCase {
 }
 
 final class JobModelOutputCacheTests: XCTestCase {
+    func testInterleavedChunkStreamsKeepTextAndCompletionSeparate() {
+        var cache = JobModelOutputCache()
+        let id = UUID()
+        let role = "审校"
+        cache.begin(jobID: id, role: role, chunkIndex: 0)
+        cache.begin(jobID: id, role: role, chunkIndex: 1)
+        cache.append(jobID: id, role: role, kind: "content", text: "A", chunkIndex: 0)
+        cache.append(jobID: id, role: role, kind: "reasoning", text: "思考", chunkIndex: 1)
+        cache.append(jobID: id, role: role, kind: "content", text: "B", chunkIndex: 1)
+        cache.append(jobID: id, role: role, kind: "content", text: "C", chunkIndex: 0)
+        cache.finish(jobID: id, role: role, chunkIndex: 1)
+        XCTAssertEqual(cache.chunkOutputs(for: id, role: role).map(\.content), ["AC", "B"])
+        XCTAssertEqual(cache.chunkOutputs(for: id, role: role).map(\.reasoning), ["", "思考"])
+        XCTAssertEqual(cache.chunkOutputs(for: id, role: role).map(\.isInProgress), [true, false])
+        cache.begin(jobID: id, role: role, chunkIndex: 1)
+        XCTAssertEqual(cache.chunkOutputs(for: id, role: role).map(\.content), ["AC", ""])
+        cache.remove(jobID: id)
+        XCTAssertTrue(cache.chunkOutputs(for: id, role: role).isEmpty)
+    }
+
     func testModelOutputIsRetainedPerJobAndResetPerAgent() {
         let firstJobID = UUID()
         let secondJobID = UUID()
@@ -896,6 +916,99 @@ final class PersistenceAndPipelineTests: XCTestCase {
             body["model"] as? String == "translator" && messages(body["messages"]).last?["content"]?.contains(String(repeating: "乙", count: 20)) == true
         })
         XCTAssertTrue(messages(secondTranslation["messages"]).first?["content"]?.contains("译王") == true)
+    }
+
+    func testRequestConcurrencyReachesLimitWhilePreservingSameFileContext() async throws {
+        for limit in [1, 3, 16] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let store = JobStore(rootURL: root)
+            let transport = ObservedChatTransport(firstWaveSize: limit)
+            let settings = AppSettings(provider: .vllm, concurrentRequests: limit, maxRetries: 0)
+            let sources = (0..<17).map { SourceDocument(name: "\($0).txt", text: "Opening of file \($0).") }
+            var orderedChunks = sources.enumerated().map { index, source in
+                TranslationChunk(index: index, fileIndex: index, fileName: source.name, source: source.text)
+            }
+            orderedChunks.append(TranslationChunk(index: 17, fileIndex: 16, fileName: sources[16].name, source: "Second scene of the last file."))
+            var job = TranslationJob(name: "Concurrency", series: true, sourceFiles: sources, chunks: orderedChunks)
+            job.guide = TranslationGuide(titleZh: "测试", sourceLanguage: "英语")
+            try await store.save(job)
+            let client = LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport)
+            let pipeline = TranslationPipeline(store: store, client: client)
+
+            let finished = try await pipeline.run(jobID: job.id, settings: settings)
+            let peak = await transport.probe.peak
+            let totalPeak = await transport.probe.totalPeak
+            XCTAssertEqual(peak[.scout], 1)
+            XCTAssertEqual(peak[.translation], limit)
+            XCTAssertEqual(peak[.review], limit)
+            XCTAssertEqual(totalPeak, limit)
+            XCTAssertEqual(finished.chunks.map(\.index), Array(0..<18))
+            XCTAssertTrue(finished.chunks.allSatisfy { $0.status == .done && $0.attempts.count == 1 })
+            XCTAssertEqual(finished.totalTokens, 18 * 60)
+            XCTAssertEqual(finished.memoryHistory.map(\.afterChunk), Array(0..<18))
+            let requests = transport.base.recordedRequests.compactMap { request -> [[String: String]]? in
+                let body = try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+                return body?["messages"] as? [[String: String]]
+            }
+            let second = try XCTUnwrap(requests.first {
+                $0.last?["content"]?.contains("【源文】\nSecond scene of the last file.") == true
+            })
+            XCTAssertTrue(second.first?["content"]?.contains("【上文译文末尾】\n你好。") == true)
+        }
+    }
+
+    func testPausingParallelReviewPreservesCompletedWorkAndResumesUnfinishedReview() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let blocked = expectation(description: "second review is still streaming")
+        let saved = expectation(description: "first review is committed")
+        let transport = ObservedChatTransport { user in
+            if user.contains("审校第 2 个片段") {
+                blocked.fulfill()
+                try await Task.sleep(for: .seconds(20))
+            }
+        }
+        let settings = AppSettings(provider: .vllm, concurrentRequests: 2, maxRetries: 0)
+        let source = SourceDocument(name: "story.txt", text: "First. Second.")
+        let chunks = ["First.", "Second."].enumerated().map { index, text in
+            TranslationChunk(index: index, fileIndex: 0, fileName: source.name, source: text, status: .translated,
+                             attempts: [TranslationAttempt(translation: index == 0 ? "第一段。" : "第二段。")])
+        }
+        var job = TranslationJob(name: "Pause", series: false, sourceFiles: [source], chunks: chunks)
+        job.guide = TranslationGuide(titleZh: "测试", sourceLanguage: "英语")
+        try await store.save(job)
+        let jobID = job.id
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+        let run = Task {
+            try await pipeline.run(jobID: jobID, settings: settings) { event in
+                if case .chunk(_, 0) = event { saved.fulfill() }
+            }
+        }
+        await fulfillment(of: [blocked, saved], timeout: 5)
+        run.cancel()
+        let paused = try await run.value
+        XCTAssertEqual(paused.status, .paused)
+        XCTAssertEqual(paused.chunks.map(\.status), [.done, .translated])
+        XCTAssertNil(paused.chunks[1].latestAttempt?.review)
+
+        let resumedTransport = MockLMStudioTransport()
+        let resumedPipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: resumedTransport))
+        let finished = try await resumedPipeline.run(jobID: jobID, settings: settings)
+        XCTAssertEqual(finished.status, .completed)
+        XCTAssertEqual(finished.chunks.map { $0.attempts.count }, [1, 1])
+        XCTAssertEqual(resumedTransport.recordedRequests.count, 1)
+    }
+
+    func testConcurrencyDefaultsForOlderProfilesAndClampsImportedSettings() throws {
+        let decoder = JSONDecoder()
+        XCTAssertEqual(try decoder.decode(AppSettings.self, from: Data("{}".utf8)).concurrentRequests, 1)
+        XCTAssertEqual(try decoder.decode(AppSettings.self, from: Data(#"{"concurrentRequests":-5}"#.utf8)).concurrentRequests, 1)
+        XCTAssertEqual(try decoder.decode(AppSettings.self, from: Data(#"{"concurrentRequests":99}"#.utf8)).concurrentRequests, 16)
+        let profile = SettingsProfileFile(name: "Parallel", settings: AppSettings(concurrentRequests: 16))
+        let data = try JSONEncoder().encode(profile)
+        XCTAssertEqual(try decoder.decode(SettingsProfileFile.self, from: data).settings.concurrentRequests, 16)
     }
 
     func testExplicitRetryGetsFreshInferenceAndRetryBudgetAfterOldHistory() async throws {
@@ -1805,6 +1918,75 @@ private final class MockLMStudioTransport: LMStudioTransport, @unchecked Sendabl
         lock.lock()
         defer { lock.unlock() }
         return try body()
+    }
+}
+
+private actor ChatConcurrencyProbe {
+    enum Stage: String {
+        case scout, translation, review
+    }
+
+    private var active: [Stage: Int] = [:]
+    private(set) var peak: [Stage: Int] = [:]
+    private(set) var totalPeak = 0
+
+    func start(_ stage: Stage) {
+        active[stage, default: 0] += 1
+        peak[stage] = max(peak[stage, default: 0], active[stage, default: 0])
+        totalPeak = max(totalPeak, active.values.reduce(0, +))
+    }
+
+    func finish(_ stage: Stage) {
+        active[stage, default: 0] -= 1
+    }
+
+    func waitForFirstWave(_ count: Int, stage: Stage) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(3)
+        while peak[stage, default: 0] < count, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+}
+
+private struct ObservedChatTransport: LMStudioTransport {
+    let base = MockLMStudioTransport()
+    let probe = ChatConcurrencyProbe()
+    var firstWaveSize = 1
+    var beforeReply: @Sendable (String) async throws -> Void = { _ in }
+
+    func send(_ request: URLRequest) async throws -> HTTPPayload {
+        try await base.send(request)
+    }
+
+    func stream(_ request: URLRequest) -> AsyncThrowingStream<String, Error> {
+        let body = try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        let messages = body?["messages"] as? [[String: String]]
+        let user = messages?.last?["content"] ?? ""
+        let stage: ChatConcurrencyProbe.Stage
+        if user.contains("预读第") {
+            stage = .scout
+        } else if user.contains("审校第") {
+            stage = .review
+        } else {
+            stage = .translation
+        }
+        return AsyncThrowingStream { continuation in
+            let task = Task {
+                await probe.start(stage)
+                do {
+                    if stage != .scout { try await probe.waitForFirstWave(firstWaveSize, stage: stage) }
+                    try await beforeReply(user)
+                    for try await event in base.stream(request) { continuation.yield(event) }
+                    await probe.finish(stage)
+                    continuation.finish()
+                } catch {
+                    await probe.finish(stage)
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
     }
 }
 

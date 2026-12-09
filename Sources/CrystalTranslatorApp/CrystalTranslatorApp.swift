@@ -138,6 +138,9 @@ final class TranslatorAppModel {
     var controllerOutput: String { modelOutputCache.output(for: selectedJobID).controllerOutput }
     var controllerOutputInProgress: Bool { modelOutputCache.output(for: selectedJobID).isControllerOutputInProgress }
     var translatorStream: String { modelOutputCache.output(for: selectedJobID).translator }
+    func chunkOutputs(role: String) -> [ChunkModelOutput] {
+        modelOutputCache.chunkOutputs(for: selectedJobID, role: role)
+    }
     func activityText(for jobID: UUID, fallback: String) -> String {
         modelOutputCache.activity(for: jobID, fallback: fallback)
     }
@@ -264,6 +267,7 @@ final class TranslatorAppModel {
     var draftProfileFile: SettingsProfileFile {
         var draft = settings
         draft.batchSize = min(4, max(2, draft.batchSize))
+        draft.concurrentRequests = draft.requestConcurrency
         draft.maxChunkCharacters = max(256, draft.maxChunkCharacters)
         draft.contextCharacters = max(0, draft.contextCharacters)
         draft.passScore = min(100, max(0, draft.passScore))
@@ -405,9 +409,14 @@ final class TranslatorAppModel {
                 self.updateActivity(jobID: jobID, message: "正在启动…")
                 await self.recordDiary(level: .info, category: .queue, jobID: jobID, message: "任务开始运行")
                 var shouldStopQueue = false
+                let events = AsyncStream.makeStream(of: PipelineEvent.self)
+                let eventReader = Task {
+                    for await event in events.stream { self.consume(event) }
+                }
+                let continuation = events.continuation
                 do {
-                    let result = try await pipeline.run(jobID: jobID, settings: runSettings) { [weak self] event in
-                        Task { @MainActor in self?.consume(event) }
+                    let result = try await pipeline.run(jobID: jobID, settings: runSettings) { event in
+                        continuation.yield(event)
                     }
                     shouldStopQueue = result.status == .paused
                     await self.recordDiary(level: result.status == .failed ? .error : .info, category: .queue, jobID: jobID, message: "任务状态：\(result.status.rawValue)")
@@ -415,6 +424,8 @@ final class TranslatorAppModel {
                     self.errorMessage = WorkspaceDiaryStore.redact(error.localizedDescription)
                     await self.recordDiary(level: .error, category: .queue, jobID: jobID, message: WorkspaceDiaryStore.redact(error.localizedDescription))
                 }
+                continuation.finish()
+                await eventReader.value
                 self.activityGuard.finish(jobID)
                 await self.refresh()
                 if shouldStopQueue { break }
@@ -630,14 +641,17 @@ final class TranslatorAppModel {
         case .status(let jobID, let message):
             updateActivity(jobID: jobID, message: message)
             Task { await recordDiary(level: .info, category: .pipeline, jobID: jobID, message: message) }
-        case .activity(let jobID, let role, let action):
+        case .activity(let jobID, let role, let action, let chunkIndex):
             updateActivity(jobID: jobID, message: "\(role)：\(action)")
-            modelOutputCache.begin(jobID: jobID, role: role)
+            modelOutputCache.begin(jobID: jobID, role: role, chunkIndex: chunkIndex)
             Task { await recordDiary(level: .info, category: .pipeline, jobID: jobID, message: "\(role)：\(action)") }
-        case .stream(let jobID, let role, let kind, let text):
-            modelOutputCache.append(jobID: jobID, role: role, kind: kind, text: text)
-        case .snapshot(let jobID, let role):
-            if ["主控", "预读", "审校"].contains(role) { modelOutputCache.completeController(jobID: jobID) }
+        case .stream(let jobID, let role, let kind, let text, let chunkIndex):
+            modelOutputCache.append(jobID: jobID, role: role, kind: kind, text: text, chunkIndex: chunkIndex)
+        case .streamFinished(let jobID, let role, let chunkIndex):
+            modelOutputCache.finish(jobID: jobID, role: role, chunkIndex: chunkIndex)
+        case .snapshot(let jobID, let role, let chunkOutput):
+            if let chunkOutput { modelOutputCache.setSnapshot(chunkOutput, jobID: jobID, role: role) }
+            if ["主控", "预读"].contains(role) { modelOutputCache.completeController(jobID: jobID) }
             Task { await refreshJob(jobID) }
         case .chunk(_, _):
             Task { await refresh() }
