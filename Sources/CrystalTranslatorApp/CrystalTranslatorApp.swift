@@ -376,22 +376,31 @@ final class TranslatorAppModel {
         isWorking = true
         worker = Task { [weak self] in
             guard let self else { return }
-            while !Task.isCancelled, let nextID = self.jobQueue.pendingIDs.first {
+            var deferredPlanningJobs: Set<UUID> = []
+            while !Task.isCancelled,
+                  let jobID = self.jobQueue.pendingIDs.first(where: { !deferredPlanningJobs.contains($0) }) {
                 let runSettings = self.settings
                 let pipeline: TranslationPipeline
                 do {
                     pipeline = try self.makePipeline()
-                    if self.jobs.first(where: { $0.id == nextID })?.guide == nil {
-                        do { try pipeline.validateInitialPlannerContext(settings: runSettings) }
-                        catch TranslationPipelineError.plannerContextExceeded { throw SettingsInputError.insufficientPlannerContext }
-                    }
                 } catch {
                     let message = WorkspaceDiaryStore.redact(error.localizedDescription)
                     self.errorMessage = message
-                    await self.recordDiary(level: .error, category: .queue, jobID: nextID, message: message)
+                    await self.recordDiary(level: .error, category: .queue, jobID: jobID, message: message)
                     break
                 }
-                guard let jobID = self.jobQueue.dequeue() else { break }
+                if self.jobs.first(where: { $0.id == jobID })?.guide == nil {
+                    do {
+                        try pipeline.validateInitialPlannerContext(settings: runSettings)
+                    } catch {
+                        let message = SettingsInputError.insufficientPlannerContext.localizedDescription
+                        if deferredPlanningJobs.isEmpty { self.errorMessage = message }
+                        deferredPlanningJobs.insert(jobID)
+                        await self.recordDiary(level: .error, category: .queue, jobID: jobID, message: message)
+                        continue
+                    }
+                }
+                self.jobQueue.remove(jobID)
                 guard self.activityGuard.begin(jobID) else { continue }
                 self.updateActivity(jobID: jobID, message: "正在启动…")
                 await self.recordDiary(level: .info, category: .queue, jobID: jobID, message: "任务开始运行")
