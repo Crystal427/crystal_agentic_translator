@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import UniformTypeIdentifiers
 import TranslatorCore
 import CoreFoundation
@@ -491,6 +492,7 @@ private struct ModelOutputPanel: View {
     var job: TranslationJob
     @State private var stage: Stage = .follow
     @State private var index: Int?
+    @State private var showRawJSON = false
 
     private var displayedStage: Stage {
         if stage != .follow { return stage }
@@ -511,6 +513,13 @@ private struct ModelOutputPanel: View {
         let thought = selected?.reasoning ?? (current == .outline ? model.controllerReasoning : "")
         let snapshots = resultSnapshots(for: current, selected: selected, isLive: isLive)
         let content = resultText(for: current, selected: selected, isLive: isLive, hasSnapshots: !snapshots.isEmpty)
+        let document: ModelOutputDocument.Content = if !snapshots.isEmpty {
+            .snapshots(snapshots, raw: showRawJSON)
+        } else if !content.isEmpty {
+            .text(content, monospaced: current != .translation)
+        } else {
+            .placeholder(isLive ? "等待正文输出…" : "暂无此阶段的模型输出")
+        }
 
         return VStack(alignment: .leading, spacing: 10) {
             Label("模型输出", systemImage: "text.bubble").font(.headline)
@@ -544,6 +553,12 @@ private struct ModelOutputPanel: View {
                     ProgressView().controlSize(.small)
                     Text("输出中").font(.caption).foregroundStyle(.secondary)
                 }
+                if !snapshots.isEmpty {
+                    Spacer()
+                    Toggle("查看原始 JSON", isOn: $showRawJSON)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                }
             }
 
             if !thought.isEmpty {
@@ -554,33 +569,21 @@ private struct ModelOutputPanel: View {
                     .lineLimit(3)
                     .truncationMode(.head)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
             }
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
-                    if content.isEmpty && snapshots.isEmpty {
-                        Text(isLive ? "等待正文输出…" : "暂无此阶段的模型输出")
-                            .foregroundStyle(.secondary)
-                    }
-                    if !content.isEmpty {
-                        if current == .translation {
-                            TranslationOutputText(text: content).equatable()
-                        } else {
-                            Text(content).font(.caption.monospaced()).textSelection(.enabled)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    ForEach(snapshots) { snapshot in AgentSnapshotView(snapshot: snapshot).equatable() }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(10)
-            }
-            .frame(height: 220)
-            .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
+            ModelOutputDocument(content: document)
+                .id(OutputSelection(stage: current, index: selected?.id, raw: showRawJSON))
+                .frame(height: 220)
+                .background(.background.opacity(0.7), in: RoundedRectangle(cornerRadius: 8))
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .padding(15).cardSurface()
+    }
+
+    private struct OutputSelection: Hashable {
+        let stage: Stage
+        let index: Int?
+        let raw: Bool
     }
 
     private func resultText(for stage: Stage, selected: ChunkModelOutput?, isLive: Bool, hasSnapshots: Bool) -> String {
@@ -613,24 +616,68 @@ private struct ModelOutputPanel: View {
     }
 }
 
-private struct TranslationOutputText: View, Equatable {
-    let text: String
-
-    var body: some View {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
-        ForEach(lines.indices, id: \.self) { index in
-            Text(lines[index].isEmpty ? " " : String(lines[index]))
-                .font(.callout)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .textSelection(.enabled)
-        }
+private struct ModelOutputDocument: NSViewRepresentable {
+    enum Content: Equatable {
+        case placeholder(String)
+        case text(String, monospaced: Bool)
+        case snapshots([AgentOutputSnapshot], raw: Bool)
     }
-}
 
-private struct AgentSnapshotView: View, Equatable {
-    var snapshot: AgentOutputSnapshot
+    final class Coordinator {
+        var content: Content?
+    }
 
-    private var title: String {
+    let content: Content
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        scroll.drawsBackground = false
+        scroll.hasHorizontalScroller = false
+        scroll.autohidesScrollers = true
+        guard let textView = scroll.documentView as? NSTextView else { return scroll }
+        textView.drawsBackground = false
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isHorizontallyResizable = false
+        textView.textContainer?.widthTracksTextView = true
+        textView.textContainerInset = NSSize(width: 10, height: 10)
+        textView.setAccessibilityLabel("模型输出正文")
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard context.coordinator.content != content,
+              let textView = scroll.documentView as? NSTextView else { return }
+        context.coordinator.content = content
+        let rendered = NSMutableAttributedString()
+        switch content {
+        case .placeholder(let message):
+            rendered.append(outputText(message, color: .secondaryLabelColor))
+        case .text(let text, let monospaced):
+            rendered.append(outputText(text, font: monospaced ? Self.monospace : Self.bodyFont))
+        case .snapshots(let snapshots, let raw):
+            for (index, snapshot) in snapshots.enumerated() {
+                if index > 0 { rendered.append(outputText("\n\n")) }
+                rendered.append(outputText(title(for: snapshot) + "\n\n", font: Self.headingFont, color: .systemPurple))
+                if raw {
+                    rendered.append(outputText(snapshot.rawJSON, font: Self.monospace))
+                } else if let object = try? JSONSerialization.jsonObject(with: Data(snapshot.structuredJSON.utf8)) {
+                    appendStructuredOutput(object, label: "", depth: 0, to: rendered)
+                } else {
+                    rendered.append(outputText("结构化结果暂不可用。", color: .secondaryLabelColor))
+                }
+            }
+        }
+        textView.textStorage?.setAttributedString(rendered)
+    }
+
+    private static let bodyFont = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+    private static let headingFont = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+    private static let monospace = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+
+    private func title(for snapshot: AgentOutputSnapshot) -> String {
         switch snapshot.role {
         case "planner": "主控规划 · 窗口 \(snapshot.windowIndex ?? 0)"
         case "plannerDraft": "大纲初读 · 窗口 \(snapshot.windowIndex ?? 0)"
@@ -640,95 +687,46 @@ private struct AgentSnapshotView: View, Equatable {
         }
     }
 
-    private var structuredValue: SnapshotJSONValue? {
-        guard let data = snapshot.structuredJSON.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) else { return nil }
-        return SnapshotJSONValue.parse(object)
+    private func outputText(_ text: String, font: NSFont = Self.bodyFont, color: NSColor = .labelColor) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: color])
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(.purple)
-            if let structuredValue {
-                SnapshotStructuredView(label: "", value: structuredValue)
-            } else {
-                Text("结构化结果暂不可用。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            DisclosureGroup("查看原始 JSON") {
-                Text(snapshot.rawJSON).font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+    private func appendStructuredOutput(_ value: Any, label: String, depth: Int, to result: NSMutableAttributedString) {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.firstLineHeadIndent = CGFloat(min(depth, 6) * 14)
+        paragraph.headIndent = paragraph.firstLineHeadIndent
+        paragraph.paragraphSpacing = 4
+        func row(_ text: String, font: NSFont, color: NSColor) {
+            result.append(NSAttributedString(string: text, attributes: [
+                .font: font, .foregroundColor: color, .paragraphStyle: paragraph
+            ]))
         }
-        .padding(9)
-        .background(.purple.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-    }
-}
 
-private indirect enum SnapshotJSONValue {
-    case scalar(String)
-    case object([(String, SnapshotJSONValue)])
-    case array([SnapshotJSONValue])
-
-    static func parse(_ value: Any) -> SnapshotJSONValue {
+        let prefix = label.isEmpty ? "" : localizedLabel(label)
         if let object = value as? [String: Any] {
-            return .object(object.keys.filter { $0 != "id" }.sorted().map { ($0, parse(object[$0] ?? NSNull())) })
+            if !prefix.isEmpty { row(prefix + "\n", font: Self.headingFont, color: .secondaryLabelColor) }
+            for key in object.keys.sorted() where key != "id" {
+                appendStructuredOutput(object[key] ?? NSNull(), label: key, depth: prefix.isEmpty ? depth : depth + 1, to: result)
+            }
+            return
         }
-        if let array = value as? [Any] { return .array(array.map(parse)) }
-        if value is NSNull { return .scalar("—") }
-        if let number = value as? NSNumber {
-            if CFGetTypeID(number) == CFBooleanGetTypeID() { return .scalar(number.boolValue ? "是" : "否") }
-            return .scalar(number.stringValue)
+        if let array = value as? [Any] {
+            if !prefix.isEmpty { row(prefix + "\n", font: Self.headingFont, color: .secondaryLabelColor) }
+            for (index, item) in array.enumerated() {
+                appendStructuredOutput(item, label: "第\(index + 1)项", depth: depth + 1, to: result)
+            }
+            return
         }
-        return .scalar(String(describing: value))
-    }
-}
-
-private struct SnapshotStructuredView: View {
-    var label: String
-    var value: SnapshotJSONValue
-
-    var body: some View { render(value, label: label, depth: 0) }
-
-    private func render(_ value: SnapshotJSONValue, label: String, depth: Int) -> AnyView {
-        switch value {
-        case .scalar(let text):
-            return AnyView(
-                HStack(alignment: .top, spacing: 8) {
-                    if !label.isEmpty { Text(localizedLabel(label)).font(.caption.weight(.medium)).foregroundStyle(.secondary).frame(width: 92, alignment: .leading) }
-                    Text(text).font(.callout).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            )
-        case .object(let fields):
-            return AnyView(
-                LazyVStack(alignment: .leading, spacing: 6) {
-                    if !label.isEmpty { Text(localizedLabel(label)).font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
-                    ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
-                        render(field.1, label: field.0, depth: depth + 1)
-                    }
-                }
-                .padding(depth == 0 ? 0 : 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(depth == 0 ? Color.clear : Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 7))
-            )
-        case .array(let values):
-            return AnyView(
-                LazyVStack(alignment: .leading, spacing: 5) {
-                    if !label.isEmpty { Text(localizedLabel(label)).font(.caption.weight(.semibold)).foregroundStyle(.secondary) }
-                    ForEach(Array(values.enumerated()), id: \.offset) { index, item in
-                        render(item, label: "第\(index + 1)项", depth: depth + 1)
-                            .padding(7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.background, in: RoundedRectangle(cornerRadius: 7))
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            )
+        let text: String
+        if value is NSNull {
+            text = "—"
+        } else if let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() {
+            text = number.boolValue ? "是" : "否"
+        } else {
+            text = String(describing: value)
         }
+        if !prefix.isEmpty { row(prefix + "　", font: Self.headingFont, color: .secondaryLabelColor) }
+        row(text + "\n", font: Self.bodyFont, color: .labelColor)
     }
 }
 

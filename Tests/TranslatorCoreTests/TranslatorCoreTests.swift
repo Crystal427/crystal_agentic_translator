@@ -895,6 +895,16 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(finished.chunks[0].attempts[0].review?.verdict, "revise")
         XCTAssertEqual(finished.chunks[0].attempts[1].review?.verdict, "pass")
         XCTAssertEqual(finished.chunks[0].finalTranslation, "你好。")
+        let translatorPrompts = transport.recordedRequests.compactMap { request -> String? in
+            guard request.url?.path == "/v1/chat/completions",
+                  let body = try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any],
+                  body["model"] as? String == "translator",
+                  let messages = body["messages"] as? [[String: String]] else { return nil }
+            return messages.compactMap { $0["content"] }.joined(separator: "\n")
+        }
+        XCTAssertEqual(translatorPrompts.count, 2)
+        XCTAssertFalse(translatorPrompts.first?.contains("使用中文自然表达") ?? true)
+        XCTAssertTrue(translatorPrompts.last?.contains("修订要求：使用中文自然表达") ?? false)
         XCTAssertGreaterThan(finished.controllerTokens, 0)
         XCTAssertGreaterThan(finished.translatorTokens, 0)
     }
