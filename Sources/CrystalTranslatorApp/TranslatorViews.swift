@@ -526,8 +526,9 @@ private struct ProgressDashboard: View {
             GeometryReader { geometry in
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 10) {
-                        if snapshots.isEmpty && content.isEmpty && reasoning.isEmpty {
-                            Text("等待模型输出…").foregroundStyle(.secondary)
+                        if content.isEmpty && reasoning.isEmpty && selectedSnapshot == nil && (output != nil || snapshots.isEmpty) {
+                            Text(output?.isInProgress == false ? "此片段没有模型审校输出" : "等待模型输出…")
+                                .foregroundStyle(.secondary)
                         }
                         if !reasoning.isEmpty {
                             DisclosureGroup("查看思考过程") {
@@ -546,7 +547,7 @@ private struct ProgressDashboard: View {
                             }
                         }
                         if let selectedSnapshot { AgentSnapshotView(snapshot: selectedSnapshot) }
-                        ForEach(snapshots.filter { selectedSnapshot == nil || $0.role != "reviewer" }) { snapshot in
+                        ForEach(snapshots.filter { output == nil || $0.role != "reviewer" }) { snapshot in
                             AgentSnapshotView(snapshot: snapshot)
                         }
                     }
