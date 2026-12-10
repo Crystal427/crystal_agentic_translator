@@ -1346,7 +1346,7 @@ public struct TranslationPipeline: Sendable {
 
     private struct StructuredRequestFailure: LocalizedError {
         let role: String
-        let error: TranslationPipelineError
+        let error: Error
         let tokens: Int
 
         var errorDescription: String? {
@@ -1375,6 +1375,7 @@ public struct TranslationPipeline: Sendable {
         var promptTokens = 0
         var completionTokens = 0
         var effort = plannerReasoning
+        var hadValidationFailure = false
         var lastError: Error = LMStudioError.invalidResponse
         for attempt in 0..<3 {
             try Task.checkCancellation()
@@ -1406,6 +1407,7 @@ public struct TranslationPipeline: Sendable {
                 } catch {
                     let validationError = error as? TranslationPipelineError
                         ?? .invalidStructuredOutput("响应不是符合要求的 JSON。")
+                    hadValidationFailure = true
                     lastError = StructuredRequestFailure(role: role, error: validationError, tokens: promptTokens + completionTokens)
                     if attempt < 2 {
                         retryPrompt.user = prompt.user + "\n上一次\(validationError.localizedDescription)\n请严格按 JSON Schema 重新输出完整 JSON，不要使用 Markdown 代码块。"
@@ -1424,12 +1426,15 @@ public struct TranslationPipeline: Sendable {
                     if case LMStudioError.emptyCompletion = error { throw error }
                     if case LMStudioError.providerStreamError = error { throw error }
                 }
+                lastError = error
                 if case LMStudioError.emptyCompletion(_, _, let finish, _, _, _, let usedPrompt, let usedCompletion, _) = error {
                     promptTokens += usedPrompt
                     completionTokens += usedCompletion
                     if finish == "length" { effort = .off }
+                    if hadValidationFailure {
+                        lastError = StructuredRequestFailure(role: role, error: error, tokens: promptTokens + completionTokens)
+                    }
                 }
-                lastError = error
                 if attempt < 2 {
                     try await prepareGenerationRetry(attempt, error: error, jobID: jobID, role: role, chunkIndex: chunkIndex, onEvent: onEvent)
                 }

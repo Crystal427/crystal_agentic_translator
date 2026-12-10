@@ -1033,10 +1033,10 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let settings = AppSettings(provider: .vllm, controllerModel: "controller", translatorModel: "translator",
                                    sentenceAlignedTranslation: true)
 
-        for succeeds in [true, false] {
-            let firstBatch = ["not JSON", incomplete, incomplete, firstHalf]
+        for (lastReply, finishReason, succeeds) in [(incomplete, "stop", true), ("", "length", true), (incomplete, "stop", false)] {
+            let firstBatch = ["not JSON", incomplete, lastReply, firstHalf]
             let responses = firstBatch + (succeeds ? [secondHalf] : [incomplete, incomplete, incomplete])
-            let transport = MockLMStudioTransport(chatResponses: responses)
+            let transport = MockLMStudioTransport(chatResponses: responses, chatFinishReasons: ["stop", "stop", finishReason])
             let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
             let job = TranslationJob(name: "Structured retry", series: false, sourceFiles: [source], chunks: [chunk], guide: guide)
             try await store.save(job)
