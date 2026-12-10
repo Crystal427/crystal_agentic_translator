@@ -848,7 +848,7 @@ public enum PipelineEvent: Sendable {
     case status(jobID: UUID, message: String)
     case activity(jobID: UUID, role: String, action: String, chunkIndex: Int? = nil)
     case stream(jobID: UUID, role: String, kind: String, text: String, chunkIndex: Int? = nil)
-    case streamReset(jobID: UUID, role: String, chunkIndex: Int?)
+    case streamReset(jobID: UUID, role: String, chunkIndex: Int?, message: String)
     case streamFinished(jobID: UUID, role: String, chunkIndex: Int)
     case snapshot(jobID: UUID, role: String, chunkOutput: AgentOutputSnapshot? = nil)
     case chunk(jobID: UUID, chunkIndex: Int)

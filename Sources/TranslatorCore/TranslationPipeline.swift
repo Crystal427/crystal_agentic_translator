@@ -843,34 +843,50 @@ public struct TranslationPipeline: Sendable {
     ) async throws -> ChunkTranslation {
         let plan = AlignedSentencePlan(source: chunk.source, language: settings.sourceLanguage == "auto" ? guide.sourceLanguage : settings.sourceLanguage)
         guard !plan.sentences.isEmpty else { throw TranslationPipelineError.noSourceText }
-        let batches = plan.batches(maxCharacters: maxBatchCharacters)
+        var batches = plan.batches(maxCharacters: maxBatchCharacters).map { (sentences: $0, canSplit: true) }
         var entries: [AlignedSentencePlan.Response.Entry] = []
         var tokens = 0
         var previousTranslation = previous
-        for (index, sentences) in batches.enumerated() {
+        var index = 0
+        while index < batches.count {
             try Task.checkCancellation()
+            let (sentences, canSplit) = batches[index]
             var context = chunk
             if index > 0 {
-                context.previousTail = String(batches[index - 1].map(\.source).joined().suffix(settings.contextCharacters))
+                context.previousTail = String(batches[index - 1].sentences.map(\.source).joined().suffix(settings.contextCharacters))
             }
             if index + 1 < batches.count {
-                context.nextHead = String(batches[index + 1].map(\.source).joined().prefix(settings.contextCharacters))
+                context.nextHead = String(batches[index + 1].sentences.map(\.source).joined().prefix(settings.contextCharacters))
             }
             context.source = sentences.map(\.source).joined(separator: "\n")
             let prompt = PromptBuilder.translator(
                 chunk: context, previousTranslation: previousTranslation, guide: guide, settings: settings,
                 revisionInstructions: revisions, alignedSentences: sentences
             )
-            let response = try await requestJSON(
-                AlignedSentencePlan.Response.self, prompt: prompt, model: settings.effectiveTranslatorModel,
-                temperature: temperature, maxTokens: TranslationOutputBudget.maxTokens(source: context.source, provider: settings.provider) + 16 * sentences.count,
-                contextLength: settings.effectiveTranslatorContext, reasoningEffort: "none", plannerReasoning: settings.translatorModelReasoning,
-                schema: Schemas.alignedTranslation(sentenceCount: sentences.count), jobID: jobID, role: "翻译模型",
-                chunkIndex: chunk.index, validate: { AlignedSentencePlan.validationError(for: $0, expected: sentences) }, onEvent: onEvent
-            )
-            entries.append(contentsOf: response.value.sentences)
-            previousTranslation = response.value.sentences.max { $0.id < $1.id }?.translation ?? previousTranslation
-            tokens += response.promptTokens + response.completionTokens
+            do {
+                let response = try await requestJSON(
+                    AlignedSentencePlan.Response.self, prompt: prompt, model: settings.effectiveTranslatorModel,
+                    temperature: temperature, maxTokens: TranslationOutputBudget.maxTokens(source: context.source, provider: settings.provider) + 16 * sentences.count,
+                    contextLength: settings.effectiveTranslatorContext, reasoningEffort: "none", plannerReasoning: settings.translatorModelReasoning,
+                    schema: Schemas.alignedTranslation(sentenceCount: sentences.count), jobID: jobID, role: "翻译模型",
+                    chunkIndex: chunk.index, validate: { AlignedSentencePlan.validationError(for: $0, expected: sentences) }, onEvent: onEvent
+                )
+                entries.append(contentsOf: response.value.sentences)
+                previousTranslation = response.value.sentences.max { $0.id < $1.id }?.translation ?? previousTranslation
+                tokens += response.promptTokens + response.completionTokens
+                index += 1
+            } catch let failure as StructuredRequestFailure where canSplit && sentences.count > 1 {
+                // Split each original batch at most once so a broken model cannot amplify requests indefinitely.
+                let midpoint = sentences.count / 2
+                batches.replaceSubrange(index...index, with: [
+                    (sentences: Array(sentences[..<midpoint]), canSplit: false),
+                    (sentences: Array(sentences[midpoint...]), canSplit: false)
+                ])
+                tokens += failure.tokens
+                let message = "第 \(chunk.index + 1) 个片段连续未通过逐句校验，改为 \(midpoint) 句和 \(sentences.count - midpoint) 句两批重试。"
+                onEvent(.log(jobID: jobID, message: message))
+                onEvent(.streamReset(jobID: jobID, role: "翻译模型", chunkIndex: chunk.index, message: message))
+            }
         }
         let result = plan.assemble(.init(sentences: entries))
         var attempt = TranslationAttempt(translation: result.text, temperature: temperature)
@@ -1325,7 +1341,17 @@ public struct TranslationPipeline: Sendable {
         default:
             break
         }
-        onEvent(.streamReset(jobID: jobID, role: role, chunkIndex: chunkIndex))
+        onEvent(.streamReset(jobID: jobID, role: role, chunkIndex: chunkIndex, message: message))
+    }
+
+    private struct StructuredRequestFailure: LocalizedError {
+        let role: String
+        let error: TranslationPipelineError
+        let tokens: Int
+
+        var errorDescription: String? {
+            "\(role)自动重试 2 次后仍失败。\(error.localizedDescription)"
+        }
     }
 
     private func requestJSON<T: Codable>(
@@ -1351,6 +1377,7 @@ public struct TranslationPipeline: Sendable {
         var effort = plannerReasoning
         var lastError: Error = LMStudioError.invalidResponse
         for attempt in 0..<3 {
+            try Task.checkCancellation()
             do {
                 let response = try await client.chat(
                     model: model,
@@ -1370,24 +1397,20 @@ public struct TranslationPipeline: Sendable {
                 do {
                     let value = try decode(type, response.content)
                     if let validationError = validate?(value) {
-                        lastError = TranslationPipelineError.invalidStructuredOutput(validationError)
-                        if attempt < 2 {
-                            retryPrompt.user += "\n上一次 JSON 虽然语法可解析，但内容不符合要求：\(validationError)请修正后重新输出完整 JSON。"
-                            if client.provider == .vllm && response.finishReason == "length" { effort = .off }
-                            onEvent(.streamReset(jobID: jobID, role: role, chunkIndex: chunkIndex))
-                        }
-                        continue
+                        throw TranslationPipelineError.invalidStructuredOutput(validationError)
                     }
                     let encoder = JSONEncoder()
                     encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
                     let structuredJSON = String(decoding: try encoder.encode(value), as: UTF8.self)
                     return (value, promptTokens, completionTokens, response.content, structuredJSON)
                 } catch {
-                    lastError = error
+                    let validationError = error as? TranslationPipelineError
+                        ?? .invalidStructuredOutput("响应不是符合要求的 JSON。")
+                    lastError = StructuredRequestFailure(role: role, error: validationError, tokens: promptTokens + completionTokens)
                     if attempt < 2 {
-                        retryPrompt.user += "\n上一次响应不是符合结构的 JSON，请严格按 JSON Schema 重新输出，不要使用 Markdown 代码块。"
+                        retryPrompt.user = prompt.user + "\n上一次\(validationError.localizedDescription)\n请严格按 JSON Schema 重新输出完整 JSON，不要使用 Markdown 代码块。"
                         if client.provider == .vllm && response.finishReason == "length" { effort = .off }
-                        onEvent(.streamReset(jobID: jobID, role: role, chunkIndex: chunkIndex))
+                        try await prepareGenerationRetry(attempt, error: validationError, jobID: jobID, role: role, chunkIndex: chunkIndex, onEvent: onEvent)
                     }
                 }
             } catch is CancellationError {

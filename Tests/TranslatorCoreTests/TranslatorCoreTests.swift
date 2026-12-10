@@ -1020,6 +1020,74 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertEqual(userPrompts.filter { $0.contains("【逐句对照】") && $0.contains("僕はうなずいた。") }.count, 2)
     }
 
+    func testStructuredTranslationSplitsAfterVisibleRetriesAndKeepsOriginalIDs() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let firstHalf = #"{"sentences":[{"id":2,"translation":"风起了。"},{"id":1,"translation":"下雨了。"}]}"#
+        let secondHalf = #"{"sentences":[{"id":4,"translation":"夜来了。"},{"id":3,"translation":"天黑了。"}]}"#
+        let incomplete = #"{"sentences":[{"id":1,"translation":"下雨了。"}]}"#
+        let source = SourceDocument(name: "story.txt", text: "雨が降った。\n風が吹いた。\n\n　日が暮れた。\n夜が来た。")
+        let chunk = TranslationChunk(index: 0, fileIndex: 0, fileName: source.name, source: source.text, status: .scouted)
+        let guide = TranslationGuide(titleZh: "测试", sourceLanguage: "日语")
+        let settings = AppSettings(provider: .vllm, controllerModel: "controller", translatorModel: "translator",
+                                   sentenceAlignedTranslation: true)
+
+        for succeeds in [true, false] {
+            let firstBatch = ["not JSON", incomplete, incomplete, firstHalf]
+            let responses = firstBatch + (succeeds ? [secondHalf] : [incomplete, incomplete, incomplete])
+            let transport = MockLMStudioTransport(chatResponses: responses)
+            let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+            let job = TranslationJob(name: "Structured retry", series: false, sourceFiles: [source], chunks: [chunk], guide: guide)
+            try await store.save(job)
+            let events = StreamPreviewRecorder()
+            do {
+                _ = try await pipeline.run(jobID: job.id, settings: settings) { event in
+                    switch event {
+                    case .log(_, let message): events.record("log", message)
+                    case .streamReset(_, _, _, let message): events.record("progress", message)
+                    default: break
+                    }
+                }
+                XCTAssertTrue(succeeds)
+            } catch {
+                XCTAssertFalse(succeeds)
+                XCTAssertTrue(error.localizedDescription.contains("自动重试 2 次后仍失败"))
+                XCTAssertTrue(error.localizedDescription.contains("句子编号 1 不在本次输入中"))
+            }
+
+            for kind in ["log", "progress"] {
+                let messages = events.values.filter { $0.kind == kind }.map(\.text)
+                XCTAssertTrue(messages.contains { $0.contains("自动重试 1/2") && $0.contains("JSON") })
+                XCTAssertTrue(messages.contains { $0.contains("自动重试 2/2") && $0.contains("缺少句子编号") })
+                XCTAssertTrue(messages.contains { $0.contains("改为 2 句和 2 句两批重试") })
+            }
+            let savedJob = try await store.loadJob(id: job.id)
+            let saved = try XCTUnwrap(savedJob)
+            XCTAssertEqual(saved.status, succeeds ? .completed : .failed)
+            XCTAssertEqual(saved.chunks[0].attempts.count, succeeds ? 1 : 0)
+            if succeeds {
+                XCTAssertEqual(saved.chunks[0].finalTranslation, "下雨了。\n风起了。\n\n　天黑了。\n夜来了。")
+                XCTAssertEqual(saved.chunks[0].attempts.last?.review?.verdict, "pass")
+                XCTAssertEqual(saved.translatorTokens, 100)
+            }
+
+            let prompts = transport.recordedRequests.compactMap { request -> String? in
+                guard let body = try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any],
+                      body["model"] as? String == "translator",
+                      let messages = body["messages"] as? [[String: String]] else { return nil }
+                return messages.last?["content"]
+            }
+            XCTAssertEqual(prompts.count, succeeds ? 5 : 7)
+            let lastPrompt = try XCTUnwrap(prompts.last)
+            let numberedSource = try XCTUnwrap(lastPrompt.components(separatedBy: "【源文】\n").dropFirst().first)
+                .components(separatedBy: "\n\n【约束要求】").first ?? ""
+            XCTAssertTrue(numberedSource.contains(#""id":3"#))
+            XCTAssertTrue(numberedSource.contains(#""id":4"#))
+            XCTAssertFalse(numberedSource.contains(#""id":1"#))
+        }
+    }
+
     func testOversizedSentenceReviewFlagsUnreviewedTranslation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }

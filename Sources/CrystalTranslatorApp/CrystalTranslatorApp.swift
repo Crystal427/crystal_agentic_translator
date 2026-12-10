@@ -663,7 +663,8 @@ final class TranslatorAppModel {
             Task { await recordDiary(level: .info, category: .pipeline, jobID: jobID, message: "\(role)：\(action)") }
         case .stream:
             break
-        case .streamReset(let jobID, let role, let chunkIndex):
+        case .streamReset(let jobID, let role, let chunkIndex, let message):
+            updateActivity(jobID: jobID, message: message)
             modelOutputCache.begin(jobID: jobID, role: role, chunkIndex: chunkIndex)
         case .streamFinished(let jobID, let role, let chunkIndex):
             modelOutputCache.finish(jobID: jobID, role: role, chunkIndex: chunkIndex)
