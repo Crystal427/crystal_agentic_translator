@@ -2709,6 +2709,13 @@ final class DirectBatchTranslationTests: XCTestCase {
         XCTAssertNotNil(first.chunks[0].translationFailure)
         XCTAssertEqual(first.chunks[0].finalTranslation, "")
         XCTAssertEqual(first.chunks[1].finalTranslation, "另一章节。")
+        do {
+            _ = try await engine.editTranslation(jobID: job.id, chunkIndex: 0, translation: " \n　", settings: settings)
+            XCTFail("Blank edits must leave the incomplete fragment and checkpoint intact")
+        } catch TranslationPipelineError.emptyTranslation {
+            let saved = try await store.loadJob(id: job.id)
+            XCTAssertEqual(saved?.chunks[0], first.chunks[0])
+        }
         let retry = MockLMStudioTransport(chatResponses: [#"{"sentences":[{"id":2,"translation":"补上漏句。"}]}"#])
         let reopenedStore = JobStore(rootURL: root)
         let result = try await pipeline(reopenedStore, retry).run(jobID: job.id, settings: settings)

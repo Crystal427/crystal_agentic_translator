@@ -4,6 +4,7 @@ import CryptoKit
 public enum TranslationPipelineError: Error, LocalizedError {
     case missingJob
     case noSourceText
+    case emptyTranslation
     case missingGuide
     case plannerContextExceeded
     case invalidStructuredOutput(String)
@@ -12,6 +13,7 @@ public enum TranslationPipelineError: Error, LocalizedError {
         switch self {
         case .missingJob: return "The translation task could not be found."
         case .noSourceText: return "Add at least one non-empty text file."
+        case .emptyTranslation: return "请填写译文后再保存。"
         case .missingGuide: return "The outline could not be generated. Check the controller model and try again."
         case .plannerContextExceeded: return "The accumulated translation guide leaves no safe context for the next planning window. Reduce the guide or increase the controller context."
         case .invalidStructuredOutput(let reason): return "模型输出未通过结构校验：\(reason)"
@@ -210,6 +212,9 @@ public struct TranslationPipeline: Sendable {
 
     public func editTranslation(jobID: UUID, chunkIndex: Int, translation: String, settings: AppSettings = AppSettings()) async throws -> TranslationJob {
         guard var job = try await store.loadJob(id: jobID), let index = job.chunks.firstIndex(where: { $0.index == chunkIndex }) else { throw TranslationPipelineError.missingJob }
+        if job.workflow == .batch, translation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw TranslationPipelineError.emptyTranslation
+        }
         let chunk = job.chunks[index]
         let guide = job.guide ?? TranslationGuide()
         let configuredSourceLanguage = settings.sourceLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
