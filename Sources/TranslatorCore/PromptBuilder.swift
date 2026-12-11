@@ -155,7 +155,8 @@ public enum PromptBuilder {
     }
 
     static func translator(chunk: TranslationChunk, previousTranslation: String, guide: TranslationGuide, settings: AppSettings,
-                           revisionInstructions: [String], alignedSentences: [AlignedSentencePlan.Sentence]?) -> ChatPrompt {
+                           revisionInstructions: [String], alignedSentences: [AlignedSentencePlan.Sentence]?,
+                           independent: Bool = false) -> ChatPrompt {
         let style = guide.style
         let related = relevantGlossary(in: chunk.source, guide: guide)
         let people = guide.characters.filter { person in
@@ -175,7 +176,14 @@ public enum PromptBuilder {
         let output = alignedSentences == nil
             ? "只输出译文，不要有任何额外说明。"
             : #"只输出 JSON 对象，格式为 {"sentences":[{"id":1,"translation":"对应译句"}]}。id 使用原文编号，translation 只包含该句译文。"#
-        let system = """
+        let system = independent ? """
+        \(settings.systemPrompt(for: .translator))
+        【体裁】\(guide.genre)
+        【上文末尾】（仅作参考）
+        \(chunk.previousTail)
+        【下文开头】（仅作参考）
+        \(chunk.nextHead)
+        """ : """
         \(settings.systemPrompt(for: .translator))
         【作品】\(guide.titleZh)｜\(guide.genre)
         【前情】
@@ -190,7 +198,7 @@ public enum PromptBuilder {
         \(chunk.nextHead)
         """
         let user = """
-        请将以下\(settings.sourceLanguage == "auto" ? guide.sourceLanguage : settings.sourceLanguage)\(settings.genre)翻译成\(settings.targetLanguage)，并且严格遵循所有约束要求。
+        请将以下\(independent || settings.sourceLanguage == "auto" ? guide.sourceLanguage : settings.sourceLanguage)\(settings.genre)翻译成\(settings.targetLanguage)，并且严格遵循所有约束要求。
         【来源小节】\(chunk.sectionTitle?.isEmpty == false ? chunk.sectionTitle! : "未标记")
 
         【源文】
@@ -307,7 +315,9 @@ public enum PromptBuilder {
     }
 
     private static func json<T: Encodable>(_ value: T) -> String {
-        guard let data = try? JSONEncoder().encode(value), let string = String(data: data, encoding: .utf8) else { return "{}" }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value), let string = String(data: data, encoding: .utf8) else { return "{}" }
         return string
     }
 

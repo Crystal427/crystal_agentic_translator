@@ -1,5 +1,10 @@
 import Foundation
 
+public enum TranslationWorkflow: String, Codable, CaseIterable, Sendable {
+    case batch
+    case outline
+}
+
 public struct AppSettings: Codable, Equatable, Sendable {
     public static let plotMemoryCharacterRange = 1_024...16_384
     public static let concurrentRequestRange = 1...16
@@ -51,6 +56,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var passScore: Int
     public var maxRetries: Int
     public var sentenceAlignedTranslation: Bool
+    public var translationWorkflow: TranslationWorkflow
+    public var batchModelReview: Bool
     public var overviewMaxWindows: Int
     public var pauseAfterOverview: Bool
     public var memoryMaxCharacters: Int
@@ -93,7 +100,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         plannerMergeReasoning: PlannerReasoning = .standard,
         plannerReadThinkingTokens: Int = 0,
         plannerMergeThinkingTokens: Int = 0,
-        sentenceAlignedTranslation: Bool = false
+        sentenceAlignedTranslation: Bool = false,
+        translationWorkflow: TranslationWorkflow = .batch,
+        batchModelReview: Bool = false
     ) {
         self.provider = provider
         self.baseURL = baseURL
@@ -113,6 +122,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.passScore = min(100, max(0, passScore))
         self.maxRetries = max(0, maxRetries)
         self.sentenceAlignedTranslation = sentenceAlignedTranslation
+        self.translationWorkflow = translationWorkflow
+        self.batchModelReview = batchModelReview
         self.overviewMaxWindows = max(1, overviewMaxWindows)
         self.pauseAfterOverview = pauseAfterOverview
         self.memoryMaxCharacters = min(max(memoryMaxCharacters, Self.plotMemoryCharacterRange.lowerBound),
@@ -146,7 +157,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         case plannerReadReasoning, plannerMergeReasoning
         case plannerReadThinkingTokens, plannerMergeThinkingTokens
         case reasoningByModel
-        case sentenceAlignedTranslation
+        case sentenceAlignedTranslation, translationWorkflow, batchModelReview
     }
 
     public init(from decoder: Decoder) throws {
@@ -184,7 +195,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
             plannerMergeReasoning: try container.decodeIfPresent(PlannerReasoning.self, forKey: .plannerMergeReasoning) ?? .standard,
             plannerReadThinkingTokens: try container.decodeIfPresent(Int.self, forKey: .plannerReadThinkingTokens) ?? 0,
             plannerMergeThinkingTokens: try container.decodeIfPresent(Int.self, forKey: .plannerMergeThinkingTokens) ?? 0,
-            sentenceAlignedTranslation: try container.decodeIfPresent(Bool.self, forKey: .sentenceAlignedTranslation) ?? false
+            sentenceAlignedTranslation: try container.decodeIfPresent(Bool.self, forKey: .sentenceAlignedTranslation) ?? false,
+            translationWorkflow: try container.decodeIfPresent(TranslationWorkflow.self, forKey: .translationWorkflow) ?? defaults.translationWorkflow,
+            batchModelReview: try container.decodeIfPresent(Bool.self, forKey: .batchModelReview) ?? defaults.batchModelReview
         )
         if let stored = try container.decodeIfPresent([String: ModelReasoningSettings].self, forKey: .reasoningByModel) {
             reasoningByModel = stored
@@ -213,6 +226,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         try container.encode(passScore, forKey: .passScore)
         try container.encode(maxRetries, forKey: .maxRetries)
         try container.encode(sentenceAlignedTranslation, forKey: .sentenceAlignedTranslation)
+        try container.encode(translationWorkflow, forKey: .translationWorkflow)
+        try container.encode(batchModelReview, forKey: .batchModelReview)
         try container.encode(overviewMaxWindows, forKey: .overviewMaxWindows)
         try container.encode(pauseAfterOverview, forKey: .pauseAfterOverview)
         try container.encode(memoryMaxCharacters, forKey: .memoryMaxCharacters)
@@ -254,9 +269,13 @@ public extension AppSettings {
     var effectiveTranslatorContext: Int { modelMode == .single ? controllerContext : translatorContext }
 
     var hasValidContextLengths: Bool {
+        hasValidContextLengths(requiringController: true)
+    }
+
+    func hasValidContextLengths(requiringController: Bool) -> Bool {
         if provider == .vllm { return controllerContext >= 1_024 }
         let range = 1_024...2_000_000
-        return range.contains(controllerContext) && range.contains(effectiveTranslatorContext)
+        return range.contains(effectiveTranslatorContext) && (!requiringController || range.contains(controllerContext))
     }
 }
 
@@ -738,6 +757,7 @@ public struct TranslationChunk: Codable, Equatable, Identifiable, Sendable {
     public var explicitRetryPending: Bool?
     public var retryCycleStartIndex: Int?
     public var finalTranslation: String
+    public var translationFailure: String?
     public var reviewScore: Int?
     public var needsHumanReview: Bool
 
@@ -801,6 +821,8 @@ public struct TranslationJob: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
     public var name: String
     public var series: Bool
+    public var workflow: TranslationWorkflow { storedWorkflow ?? .outline }
+    private var storedWorkflow: TranslationWorkflow?
     public var status: JobStatus
     public var createdAt: Date
     public var updatedAt: Date
@@ -818,10 +840,11 @@ public struct TranslationJob: Codable, Equatable, Identifiable, Sendable {
     public var translatorTokens: Int
     public var error: String?
 
-    public init(id: UUID = UUID(), name: String, series: Bool, status: JobStatus = .queued, createdAt: Date = .now, updatedAt: Date = .now, startedAt: Date? = nil, sourceFiles: [SourceDocument], chunks: [TranslationChunk], sections: [DocumentSection]? = nil, guide: TranslationGuide? = nil, plannerCheckpoint: PlannerCheckpoint? = nil, agentOutputSnapshots: [AgentOutputSnapshot]? = nil, memory: String = "", memoryHistory: [MemorySnapshot] = [], totalTokens: Int = 0, controllerTokens: Int = 0, translatorTokens: Int = 0, error: String? = nil) {
+    public init(id: UUID = UUID(), name: String, series: Bool, status: JobStatus = .queued, createdAt: Date = .now, updatedAt: Date = .now, startedAt: Date? = nil, sourceFiles: [SourceDocument], chunks: [TranslationChunk], sections: [DocumentSection]? = nil, guide: TranslationGuide? = nil, plannerCheckpoint: PlannerCheckpoint? = nil, agentOutputSnapshots: [AgentOutputSnapshot]? = nil, memory: String = "", memoryHistory: [MemorySnapshot] = [], totalTokens: Int = 0, controllerTokens: Int = 0, translatorTokens: Int = 0, error: String? = nil, workflow: TranslationWorkflow = .outline) {
         self.id = id
         self.name = name
         self.series = series
+        self.storedWorkflow = workflow == .outline ? nil : workflow
         self.status = status
         self.createdAt = createdAt
         self.updatedAt = updatedAt
@@ -840,7 +863,9 @@ public struct TranslationJob: Codable, Equatable, Identifiable, Sendable {
         self.error = error
     }
 
-    public var completedCount: Int { chunks.filter { $0.status == .done || $0.status == .flagged }.count }
+    public var completedCount: Int {
+        chunks.filter { $0.status == .done || ($0.status == .flagged && !$0.finalTranslation.isEmpty) }.count
+    }
     public var averageScore: Int? {
         let values = chunks.compactMap(\.reviewScore)
         guard !values.isEmpty else { return nil }
@@ -850,6 +875,7 @@ public struct TranslationJob: Codable, Equatable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, series, status, createdAt, updatedAt, startedAt, sourceFiles, chunks, sections, guide, plannerCheckpoint, agentOutputSnapshots, memory, memoryHistory, totalTokens, controllerTokens, translatorTokens, error
+        case storedWorkflow = "workflow"
     }
 }
 

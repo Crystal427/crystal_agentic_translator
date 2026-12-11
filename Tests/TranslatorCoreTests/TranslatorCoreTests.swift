@@ -3,6 +3,14 @@ import Network
 import XCTest
 @testable import TranslatorCore
 
+private extension TranslationPipeline {
+    func createOutlineJob(name: String, sources: [SourceDocument], series: Bool, settings: AppSettings) async throws -> TranslationJob {
+        var settings = settings
+        settings.translationWorkflow = .outline
+        return try await createJob(name: name, sources: sources, series: series, settings: settings)
+    }
+}
+
 final class TextProcessingTests: XCTestCase {
     func testNormalizeLineEndingsTrailingWhitespaceAndBlankRuns() {
         let input = "First  \r\n\r\n\r\n\r\n\r\nSecond\t \r"
@@ -98,7 +106,7 @@ final class TextProcessingTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: MockLMStudioTransport()))
-        let job = try await pipeline.createJob(name: "Chapter boundary", sources: [SourceDocument(name: "夢十夜.txt", text: source)], series: false, settings: AppSettings(maxChunkCharacters: 256))
+        let job = try await pipeline.createOutlineJob(name: "Chapter boundary", sources: [SourceDocument(name: "夢十夜.txt", text: source)], series: false, settings: AppSettings(maxChunkCharacters: 256))
         let secondNight = try XCTUnwrap(job.sections?.first { $0.title == "第二夜" })
         let secondNightChunk = try XCTUnwrap(job.chunks.first { $0.source.hasPrefix("第二夜") })
 
@@ -153,7 +161,7 @@ final class TextProcessingTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: MockLMStudioTransport()))
-        let job = try await pipeline.createJob(name: "夢十夜", sources: [SourceDocument(name: "夢十夜.txt", text: source)], series: false, settings: AppSettings(maxChunkCharacters: 256))
+        let job = try await pipeline.createOutlineJob(name: "夢十夜", sources: [SourceDocument(name: "夢十夜.txt", text: source)], series: false, settings: AppSettings(maxChunkCharacters: 256))
         XCTAssertEqual(job.sections?.map(\.title), sections.map(\.title))
         XCTAssertTrue(job.chunks.contains { $0.sectionTitle == "第一夜" })
         XCTAssertTrue(job.chunks.contains { $0.sectionTitle == "第二夜" })
@@ -476,7 +484,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let settings = AppSettings(controllerModel: "controller", translatorModel: "translator", maxChunkCharacters: 2_000, pauseAfterOverview: false)
         let client = LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport)
         let pipeline = TranslationPipeline(store: store, client: client)
-        let job = try await pipeline.createJob(name: "Smoke", sources: [SourceDocument(name: "story.txt", text: "Hello there.")], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Smoke", sources: [SourceDocument(name: "story.txt", text: "Hello there.")], series: false, settings: settings)
         let finished = try await pipeline.run(jobID: job.id, settings: settings)
 
         XCTAssertEqual(finished.status, .completed)
@@ -524,7 +532,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         settings.controllerModelReasoning = .medium
         let sources = [SourceDocument(name: "test.txt", text: "こんにちは。")]
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: recoveringTransport))
-        let job = try await pipeline.createJob(name: "Retry", sources: sources, series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Retry", sources: sources, series: false, settings: settings)
         let result = try await pipeline.run(jobID: job.id, settings: settings)
         XCTAssertEqual(result.status, .completed)
         XCTAssertEqual(result.chunks.first?.finalTranslation, "你好。")
@@ -538,7 +546,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         XCTAssertTrue(requests.allSatisfy { $0["max_tokens"] == nil })
 
         let failingPipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
-        let failing = try await failingPipeline.createJob(name: "Retry limit", sources: sources, series: false, settings: settings)
+        let failing = try await failingPipeline.createOutlineJob(name: "Retry limit", sources: sources, series: false, settings: settings)
         do {
             _ = try await failingPipeline.run(jobID: failing.id, settings: settings)
             XCTFail("The request should fail after exhausting retries")
@@ -595,7 +603,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let second = order.chapters[1].id
         XCTAssertTrue(order.move(second, to: first))
         let sources = order.chapters.map { SourceDocument(name: $0.url.lastPathComponent, text: "Chapter \($0.url.lastPathComponent).") }
-        let job = try await pipeline.createJob(name: "Ordered", sources: sources, series: true, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Ordered", sources: sources, series: true, settings: settings)
         let finished = try await pipeline.run(jobID: job.id, settings: settings)
         XCTAssertEqual(finished.status, .completed)
         XCTAssertEqual(finished.sourceFiles.map(\.name), ["02.txt", "01.txt"])
@@ -659,7 +667,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let first = TranslationPipeline(store: store, client: firstClient)
         let sources = [SourceDocument(name: "1.txt", text: "FIRST_CHAPTER_MARKER"),
                        SourceDocument(name: "2.txt", text: "SECOND_CHAPTER_MARKER")]
-        let job = try await first.createJob(name: "Chapters", sources: sources, series: true, settings: settings)
+        let job = try await first.createOutlineJob(name: "Chapters", sources: sources, series: true, settings: settings)
         let interrupted = try await first.run(jobID: job.id, settings: settings)
         XCTAssertEqual(interrupted.status, .paused)
         XCTAssertEqual(interrupted.plannerCheckpoint?.nextFileIndex, 1)
@@ -719,7 +727,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let transport = MockLMStudioTransport(longScoutMemory: true)
         let client = LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport)
         let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: client)
-        let job = try await pipeline.createJob(name: "Novel", sources: [SourceDocument(name: "01.txt", text: "Hello.")],
+        let job = try await pipeline.createOutlineJob(name: "Novel", sources: [SourceDocument(name: "01.txt", text: "Hello.")],
                                                series: false, settings: settings)
         let finished = try await pipeline.run(jobID: job.id, settings: settings)
         XCTAssertEqual(finished.status, .completed)
@@ -732,7 +740,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: LMStudioClient(baseURL: "http://127.0.0.1:1234"))
         let source = String(repeating: "夢を見ていた。", count: 4_000)
         var settings = AppSettings(maxChunkCharacters: 32_768)
-        let compact = try await pipeline.createJob(name: "Compact", sources: [SourceDocument(name: "01.txt", text: source)],
+        let compact = try await pipeline.createOutlineJob(name: "Compact", sources: [SourceDocument(name: "01.txt", text: source)],
                                                    series: false, settings: settings)
         XCTAssertGreaterThan(compact.chunks.count, 1)
         XCTAssertEqual(compact.chunks.map(\.rawText).joined(), source)
@@ -746,7 +754,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
 
         settings.provider = .vllm
         settings.controllerContext = 128_000
-        let large = try await pipeline.createJob(name: "Large", sources: [SourceDocument(name: "01.txt", text: source)],
+        let large = try await pipeline.createOutlineJob(name: "Large", sources: [SourceDocument(name: "01.txt", text: source)],
                                                  series: false, settings: settings)
         XCTAssertEqual(large.chunks.count, 1)
         XCTAssertEqual(large.chunks.first?.rawText, source)
@@ -760,7 +768,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
                                    systemPrompts: [SystemPromptRole.reviewer.rawValue: reviewInstructions])
         let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm))
         let source = String(repeating: "She walked through the garden and stopped at the gate. ", count: 3_700).trimmingCharacters(in: .whitespaces)
-        let job = try await pipeline.createJob(name: "Garden", sources: [SourceDocument(name: "01.txt", text: source)],
+        let job = try await pipeline.createOutlineJob(name: "Garden", sources: [SourceDocument(name: "01.txt", text: source)],
                                                series: false, settings: settings)
         XCTAssertLessThan(job.chunks.count, 200)
         XCTAssertEqual(job.chunks.map(\.rawText).joined(), source)
@@ -779,7 +787,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let transport = MockLMStudioTransport(chatResponses: ["not JSON"])
         let settings = AppSettings(controllerModel: "controller", translatorModel: "translator", maxChunkCharacters: 2_000, pauseAfterOverview: true)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
-        let job = try await pipeline.createJob(name: "Retry", sources: [SourceDocument(name: "story.txt", text: "Hello there.")], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Retry", sources: [SourceDocument(name: "story.txt", text: "Hello there.")], series: false, settings: settings)
         let awaiting = try await pipeline.run(jobID: job.id, settings: settings)
         XCTAssertEqual(awaiting.status, .awaitingGuide)
         let plannerCalls = transport.recordedRequests.filter { request in
@@ -806,7 +814,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let transport = MockLMStudioTransport(chatResponses: ["{}", validJSON])
         let settings = AppSettings(controllerModel: "controller", translatorModel: "translator", pauseAfterOverview: true)
         let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
-        let job = try await pipeline.createJob(name: "Semantic retry", sources: [SourceDocument(name: "story.txt", text: "第一夜\n本文。")], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Semantic retry", sources: [SourceDocument(name: "story.txt", text: "第一夜\n本文。")], series: false, settings: settings)
         let planned = try await pipeline.run(jobID: job.id, settings: settings)
         XCTAssertEqual(planned.status, .awaitingGuide)
         XCTAssertEqual(planned.guide?.titleZh, "测试作品")
@@ -830,7 +838,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let settings = AppSettings(controllerModel: "controller", translatorModel: "translator", pauseAfterOverview: true)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
         let source = "第一夜\n主人公は目を覚ます。\n"
-        let job = try await pipeline.createJob(name: "Section validation", sources: [SourceDocument(name: "story.txt", text: source)], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Section validation", sources: [SourceDocument(name: "story.txt", text: source)], series: false, settings: settings)
         let knownID = try XCTUnwrap(job.sections?.first?.id)
         let response = TranslationGuide(
             titleZh: "测试作品",
@@ -889,7 +897,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let transport = MockLMStudioTransport(chatResponses: responses)
         let settings = AppSettings(controllerModel: "controller", translatorModel: "translator", maxChunkCharacters: 2_000, maxRetries: 1, pauseAfterOverview: false)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
-        let job = try await pipeline.createJob(name: "Revision", sources: [SourceDocument(name: "story.txt", text: "Hello there.")], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Revision", sources: [SourceDocument(name: "story.txt", text: "Hello there.")], series: false, settings: settings)
         let finished = try await pipeline.run(jobID: job.id, settings: settings)
         XCTAssertEqual(finished.status, .completed)
         XCTAssertEqual(finished.chunks[0].attempts.count, 2)
@@ -991,7 +999,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
                                    passScore: 100, maxRetries: 1, sentenceAlignedTranslation: true)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
         let source = SourceDocument(name: "chapter.txt", text: "「行こう！」彼女\nは\n言っ\nた。\n\n　僕はうなずいた。")
-        let job = try await pipeline.createJob(name: "Aligned translation", sources: [source], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Aligned translation", sources: [source], series: false, settings: settings)
         _ = try await pipeline.run(jobID: job.id, settings: settings)
 
         let persisted = try await store.loadJob(id: job.id)
@@ -1200,7 +1208,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let transport = MockLMStudioTransport()
         let settings = AppSettings(controllerModel: "controller", translatorModel: "translator", maxChunkCharacters: 256, batchSize: 2, passScore: 50, maxRetries: 0, pauseAfterOverview: false)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
-        let job = try await pipeline.createJob(name: "Batch context", sources: [SourceDocument(name: "story.txt", text: source)], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Batch context", sources: [SourceDocument(name: "story.txt", text: source)], series: false, settings: settings)
         XCTAssertEqual(job.chunks.count, 2)
         _ = try await pipeline.run(jobID: job.id, settings: settings)
 
@@ -1284,7 +1292,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
             SourceDocument(name: "second.txt", text: "星灯が消えた。"),
             SourceDocument(name: "third.txt", text: "月が見えた。")
         ]
-        let job = try await pipeline.createJob(name: "Plan", sources: sources, series: true, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Plan", sources: sources, series: true, settings: settings)
         let planned = try await pipeline.run(jobID: job.id, settings: settings) { event in
             if case .snapshot(_, "大纲初读", let snapshot) = event, snapshot?.windowIndex == 2 {
                 releaseFirst.continuation.finish()
@@ -1340,7 +1348,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let settings = AppSettings(provider: .vllm, concurrentRequests: 2, pauseAfterOverview: true)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
         let sources = [SourceDocument(name: "first.txt", text: "灯守が来た。"), SourceDocument(name: "second.txt", text: "灯守は笑った。")]
-        let job = try await pipeline.createJob(name: "Glossary", sources: sources, series: true, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Glossary", sources: sources, series: true, settings: settings)
         let planned = try await pipeline.run(jobID: job.id, settings: settings)
         let guide = try XCTUnwrap(planned.guide)
         let glossary = PromptBuilder.relevantGlossary(in: "灯守", guide: guide)
@@ -1371,7 +1379,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
             SourceDocument(name: "second.txt", text: "はる、と呼んだ。"),
             SourceDocument(name: "third.txt", text: "はるは笑った。")
         ]
-        let job = try await pipeline.createJob(name: "Alias", sources: sources, series: true, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Alias", sources: sources, series: true, settings: settings)
         let planned = try await pipeline.run(jobID: job.id, settings: settings)
         let characters = try XCTUnwrap(planned.guide?.characters)
         XCTAssertEqual(characters.map(\.source), ["結城遥"])
@@ -1395,7 +1403,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let settings = AppSettings(provider: .vllm, controllerContext: 8_192, concurrentRequests: 2, pauseAfterOverview: true)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
         let sources = [SourceDocument(name: "first.txt", text: "星灯を見つけた。"), SourceDocument(name: "second.txt", text: "星灯が消えた。")]
-        let job = try await pipeline.createJob(name: "Compact", sources: sources, series: true, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Compact", sources: sources, series: true, settings: settings)
         let planned = try await pipeline.run(jobID: job.id, settings: settings)
         XCTAssertEqual(planned.status, .awaitingGuide)
         XCTAssertEqual(planned.guide?.synopsis, "一段测试故事。")
@@ -1418,7 +1426,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let client = LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport)
         let pipeline = TranslationPipeline(store: store, client: client)
         let sources = [SourceDocument(name: "held.txt", text: "Hello."), SourceDocument(name: "saved.txt", text: "Goodbye.")]
-        let job = try await pipeline.createJob(name: "Pause plan", sources: sources, series: true, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Pause plan", sources: sources, series: true, settings: settings)
         let paused = try await Task {
             try await pipeline.run(jobID: job.id, settings: settings) { event in
                 if case .snapshot(_, "大纲初读", let snapshot) = event, snapshot?.windowIndex == 2 {
@@ -1457,7 +1465,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
                                    plannerReadReasoning: .off, plannerMergeReasoning: .standard)
         let client = LMStudioClient(baseURL: "https://example.test", provider: .glmCodingPlan, transport: transport)
         let pipeline = TranslationPipeline(store: store, client: client)
-        let job = try await pipeline.createJob(name: "Short", sources: [.init(name: "story.txt", text: "Hello.")],
+        let job = try await pipeline.createOutlineJob(name: "Short", sources: [.init(name: "story.txt", text: "Hello.")],
                                                series: false, settings: settings)
         let planned = try await pipeline.run(jobID: job.id, settings: settings)
         XCTAssertEqual(planned.status, .awaitingGuide)
@@ -1705,7 +1713,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let transport = MockLMStudioTransport(cancelChatWhenUserContains: "审校第")
         let settings = AppSettings(controllerModel: "controller", translatorModel: "translator", pauseAfterOverview: false)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
-        let job = try await pipeline.createJob(name: "Cancel", sources: [SourceDocument(name: "story.txt", text: "Hello there.")], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Cancel", sources: [SourceDocument(name: "story.txt", text: "Hello there.")], series: false, settings: settings)
 
         let paused = try await pipeline.run(jobID: job.id, settings: settings)
         XCTAssertEqual(paused.status, .paused)
@@ -1720,7 +1728,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let transport = MockLMStudioTransport(cancelChatWhenUserContains: "以下记忆有", longScoutMemory: true)
         let settings = AppSettings(controllerModel: "controller", translatorModel: "translator", pauseAfterOverview: false)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
-        let job = try await pipeline.createJob(name: "Cancel compression", sources: [SourceDocument(name: "story.txt", text: "Hello there.")], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Cancel compression", sources: [SourceDocument(name: "story.txt", text: "Hello there.")], series: false, settings: settings)
 
         let paused = try await pipeline.run(jobID: job.id, settings: settings)
         XCTAssertEqual(paused.status, .paused)
@@ -1760,7 +1768,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         settings.overviewMaxWindows = 1
         let transport = MockLMStudioTransport()
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
-        let job = try await pipeline.createJob(name: "Budgeted", sources: [SourceDocument(name: "long.txt", text: sourceText)], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Budgeted", sources: [SourceDocument(name: "long.txt", text: sourceText)], series: false, settings: settings)
         let planned = try await pipeline.run(jobID: job.id, settings: settings)
         let checkpoint = try XCTUnwrap(planned.plannerCheckpoint)
         XCTAssertGreaterThan(checkpoint.completedWindows.count, 1)
@@ -1800,7 +1808,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         var settings = AppSettings(controllerModel: "controller", translatorModel: "translator", controllerContext: 4_096, maxChunkCharacters: 12_000, pauseAfterOverview: true)
         settings.overviewMaxWindows = 1
         let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: MockLMStudioTransport()))
-        let job = try await pipeline.createJob(name: "Dense sections", sources: [SourceDocument(name: "dense.txt", text: sourceText)], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Dense sections", sources: [SourceDocument(name: "dense.txt", text: sourceText)], series: false, settings: settings)
         let planned = try await pipeline.run(jobID: job.id, settings: settings)
         let checkpoint = try XCTUnwrap(planned.plannerCheckpoint)
         XCTAssertGreaterThan(checkpoint.completedWindows.count, 1)
@@ -1820,7 +1828,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         let source = "第一夜\n" + String(repeating: "主人公は歩く。主人公様は止まる。龍王を思い出す。\n", count: 1_000)
         let store = JobStore(rootURL: root)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
-        let job = try await pipeline.createJob(name: "夢十夜", sources: [SourceDocument(name: "夢十夜.txt", text: source)], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "夢十夜", sources: [SourceDocument(name: "夢十夜.txt", text: source)], series: false, settings: settings)
         let sectionID = try XCTUnwrap(job.sections?.first?.id)
         let first = TranslationGuide(
             titleZh: "锁定标题",
@@ -1896,7 +1904,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
             rules: ["忠实原文", "术语一致", "保留段落"]
         )
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
-        let job = try await pipeline.createJob(name: "Long guide", sources: [SourceDocument(name: "long.txt", text: source)], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Long guide", sources: [SourceDocument(name: "long.txt", text: source)], series: false, settings: settings)
         transport.enqueueChatResponses([String(decoding: try JSONEncoder().encode(guide), as: UTF8.self)])
         do {
             _ = try await pipeline.run(jobID: job.id, settings: settings)
@@ -1920,7 +1928,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         let store = JobStore(rootURL: root)
         let settings = AppSettings(controllerModel: "controller", translatorModel: "translator", pauseAfterOverview: true)
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: MockLMStudioTransport()))
-        var job = try await pipeline.createJob(name: "Resume", sources: [SourceDocument(name: "resume.txt", text: "一段用于恢复测试的原文。")], series: false, settings: settings)
+        var job = try await pipeline.createOutlineJob(name: "Resume", sources: [SourceDocument(name: "resume.txt", text: "一段用于恢复测试的原文。")], series: false, settings: settings)
         job.status = .failed
         job.error = "previous empty model completion"
         job.chunks[0].status = .translating
@@ -1938,7 +1946,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         let transport = MockLMStudioTransport()
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: "not a url", provider: .glmCodingPlan, transport: transport))
         let source = String(repeating: "The narrator describes a quiet afternoon in the old house. ", count: 4) + "The quoted word 「ありがとう」 appears once."
-        var job = try await pipeline.createJob(name: "Offline edits", sources: [SourceDocument(name: "story.txt", text: source)], series: false, settings: AppSettings())
+        var job = try await pipeline.createOutlineJob(name: "Offline edits", sources: [SourceDocument(name: "story.txt", text: source)], series: false, settings: AppSettings())
         let historicalReview = TranslationReview(
             scores: ReviewScores(accuracy: 9, completeness: 9, terminology: 8, fluency: 9, style: 9),
             verdict: "pass",
@@ -2061,7 +2069,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
             SourceDocument(name: "ch1.txt", text: "結城遥は星灯会へ向かった。"),
             SourceDocument(name: "ch2.txt", text: "遥は静かにうなずいた。")
         ]
-        let job = try await pipeline.createJob(name: "Minimal", sources: sources, series: true, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Minimal", sources: sources, series: true, settings: settings)
         let finished = try await pipeline.run(jobID: job.id, settings: settings)
         let guide = try XCTUnwrap(finished.guide)
         XCTAssertEqual(finished.status, .completed)
@@ -2125,7 +2133,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         let source = SourceDocument(name: "novel.txt", text: "冒頭の文。" + String(repeating: "物語が続く。", count: 500) + "末尾の文。")
         let transport = MockLMStudioTransport()
         let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
-        let job = try await pipeline.createJob(name: "Stale boundary", sources: [source], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Stale boundary", sources: [source], series: false, settings: settings)
         let firstRun = try await pipeline.run(jobID: job.id, settings: settings)
         let validCheckpoint = try XCTUnwrap(firstRun.plannerCheckpoint)
         XCTAssertGreaterThan(validCheckpoint.completedWindows.count, 1)
@@ -2166,7 +2174,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
             let settings = AppSettings(provider: .vllm, controllerModel: "controller", translatorModel: "translator",
                                        pauseAfterOverview: true, sourceLanguage: configured)
             let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
-            let job = try await pipeline.createJob(name: "Mixed-(configured)", sources: [SourceDocument(name: "en.txt", text: sourceText)], series: false, settings: settings)
+            let job = try await pipeline.createOutlineJob(name: "Mixed-(configured)", sources: [SourceDocument(name: "en.txt", text: sourceText)], series: false, settings: settings)
             let planned = try await pipeline.run(jobID: job.id, settings: settings)
             XCTAssertEqual(planned.guide?.sourceLanguage, "英语")
         }
@@ -2215,7 +2223,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         let transport = MockLMStudioTransport(chatResponses: [""], chatFinishReasons: ["length"])
         let pipeline = TranslationPipeline(store: JobStore(rootURL: root), client: LMStudioClient(baseURL: "http://127.0.0.1:1234", transport: transport))
         let settings = AppSettings(controllerModel: "controller", translatorModel: "translator")
-        let job = try await pipeline.createJob(name: "Empty", sources: [SourceDocument(name: "empty.txt", text: "A short passage.")], series: false, settings: settings)
+        let job = try await pipeline.createOutlineJob(name: "Empty", sources: [SourceDocument(name: "empty.txt", text: "A short passage.")], series: false, settings: settings)
         do {
             _ = try await pipeline.run(jobID: job.id, settings: settings)
             XCTFail("Expected the empty completion diagnostic")
@@ -2566,6 +2574,154 @@ private func plannerTestGuide() -> TranslationGuide {
 private func plannerTestJSON(_ guide: TranslationGuide) -> String {
     guard let data = try? JSONEncoder().encode(guide) else { return "{}" }
     return String(decoding: data, as: UTF8.self)
+}
+
+final class DirectBatchTranslationTests: XCTestCase {
+    private func tempRoot() -> URL { FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString) }
+
+    private func pipeline(_ store: JobStore, _ transport: any LMStudioTransport) -> TranslationPipeline {
+        TranslationPipeline(store: store, client: LMStudioClient(baseURL: "http://127.0.0.1:8000", provider: .vllm, transport: transport))
+    }
+
+    private static func input(_ user: String) -> String {
+        user.components(separatedBy: "【源文】\n").last?.components(separatedBy: "\n\n【约束要求】").first ?? ""
+    }
+
+    private func inputs(_ transport: MockLMStudioTransport) -> [String] {
+        transport.recordedRequests.compactMap { request in
+            guard let body = try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any],
+                  let messages = body["messages"] as? [[String: String]], let user = messages.last?["content"] else { return nil }
+            return user
+        }
+    }
+
+    private func ids(in prompt: String) throws -> [Int] {
+        let rows = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(Self.input(prompt).utf8)) as? [[String: Any]])
+        return rows.compactMap { $0["id"] as? Int }
+    }
+
+    func testDirectBatchCompletesOnlyMissingIDsAndPreservesLayout() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport(chatResponses: [
+            #"{"sentences":[{"id":3,"translation":"点了点头。"},{"id":1,"translation":"「走吧！」"},{"id":2,"translation":""}]}"#,
+            // ID 3 is between 2 and 4, but wasn't requested during supplementation.
+            #"{"sentences":[{"id":3,"translation":"错误覆盖。"},{"id":4,"translation":"她望向天空。"}]}"#,
+            #"{"sentences":[{"id":4,"translation":"她望向天空。"}]}"#,
+            #"{"sentences":[{"id":2,"translation":"来得及吗？"}]}"#
+        ])
+        let pipeline = pipeline(store, transport)
+        var settings = AppSettings(provider: .vllm, controllerModel: "", translatorModel: "translator")
+        let source = SourceDocument(name: "01.txt", text: "「行こう！」\n\n　間に合う？\n\n　僕はうなずいた。\n\n　空を見た。")
+        let job = try await pipeline.createJob(name: "Direct", sources: [source], series: true, settings: settings)
+        let persisted = try await store.loadJob(id: job.id)
+        XCTAssertEqual(persisted?.workflow, .batch)
+        var guide = try XCTUnwrap(job.guide)
+        guide.terms = [GlossaryEntry(source: "空", target: "天空")]
+        _ = try await pipeline.updateGuide(jobID: job.id, guide: guide)
+        settings.translationWorkflow = .outline // A new configuration does not change a saved job's workflow.
+        let result = try await pipeline.run(jobID: job.id, settings: settings)
+        let requests = inputs(transport)
+        XCTAssertEqual(try requests.map { try ids(in: $0) }, [[1, 2, 3, 4], [2, 4], [2, 4], [2]])
+        XCTAssertTrue(requests[0].contains("空→天空"))
+        XCTAssertTrue(requests[2].contains("句子编号 3 不在本批输入中"))
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertEqual(result.controllerTokens, 0)
+        XCTAssertNil(result.chunks[0].reviewScore)
+        XCTAssertEqual(result.chunks[0].finalTranslation, "「走吧！」\n\n　来得及吗？\n\n　点了点头。\n\n　她望向天空。")
+    }
+
+    func testDirectBatchSavesSameFileResultsBeforePauseAndResumesInOrder() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let saved = expectation(description: "first fragment committed")
+        let overlap = expectation(description: "second fragment entered provider")
+        let base = MockLMStudioTransport(chatResponses: [#"{"sentences":[{"id":1,"translation":"前半。"}]}"#])
+        let transport = ObservedChatTransport(base: base, firstWaveSize: 2, beforeReply: { user in
+            if Self.input(user).contains("後半") {
+                overlap.fulfill()
+                try await Task.sleep(for: .seconds(20))
+            }
+        })
+        let engine = pipeline(store, transport)
+        let settings = AppSettings(provider: .vllm, maxChunkCharacters: 256, concurrentRequests: 2)
+        let source = SourceDocument(name: "01.txt", text: "前半\(String(repeating: "の言葉", count: 48))。\n\n後半\(String(repeating: "の言葉", count: 48))。")
+        let job = try await engine.createJob(name: "Concurrent", sources: [source], series: true, settings: settings)
+        XCTAssertEqual(job.chunks.count, 2)
+        let run = Task {
+            try await engine.run(jobID: job.id, settings: settings) { event in
+                if case .chunk(_, 0) = event { saved.fulfill() }
+            }
+        }
+        await fulfillment(of: [overlap, saved], timeout: 5)
+        let liveOutput = try await store.output(jobID: job.id, fileIndex: 0)
+        XCTAssertEqual(liveOutput, "前半。\n\n【待翻译：片段 2】")
+        run.cancel()
+        let paused = try await run.value
+        let peak = await transport.probe.peak[.translation]
+        XCTAssertEqual(peak, 2)
+        XCTAssertEqual(paused.status, .paused)
+        XCTAssertEqual(paused.chunks[0].status, .done)
+        let resume = MockLMStudioTransport(chatResponses: [#"{"sentences":[{"id":1,"translation":"后半。"}]}"#])
+        let result = try await pipeline(store, resume).run(jobID: job.id, settings: settings)
+        let requests = inputs(resume)
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertTrue(Self.input(requests[0]).contains("後半"))
+        XCTAssertEqual(result.chunks.map(\.finalTranslation), ["前半。", "后半。"])
+    }
+
+    func testExhaustedBatchKeepsOtherResultsAndRetriesOnlyMissingChunk() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport { user in
+            let input = Self.input(user)
+            if input.contains("First") { return #"{"sentences":[{"id":1,"translation":"第一句。"}]}"# }
+            if input.contains("Missing") { return #"{"sentences":[]}"# }
+            return #"{"sentences":[{"id":1,"translation":"另一章节。"}]}"#
+        }
+        let engine = pipeline(store, transport)
+        let settings = AppSettings(provider: .vllm)
+        let sources = [SourceDocument(name: "01.txt", text: "First.\n\nMissing."), SourceDocument(name: "02.txt", text: "Second.")]
+        let job = try await engine.createJob(name: "Isolated", sources: sources, series: true, settings: settings)
+        let first = try await engine.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(first.status, .failed)
+        XCTAssertEqual(first.completedCount, 1)
+        XCTAssertEqual(first.chunks[0].attempts.count, 0)
+        XCTAssertNotNil(first.chunks[0].translationFailure)
+        XCTAssertEqual(first.chunks[0].finalTranslation, "")
+        XCTAssertEqual(first.chunks[1].finalTranslation, "另一章节。")
+        let retry = MockLMStudioTransport(chatResponses: [#"{"sentences":[{"id":2,"translation":"补上漏句。"}]}"#])
+        let reopenedStore = JobStore(rootURL: root)
+        let result = try await pipeline(reopenedStore, retry).run(jobID: job.id, settings: settings)
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertNil(result.chunks[0].translationFailure)
+        XCTAssertEqual(result.chunks.map(\.finalTranslation), ["第一句。\n\n补上漏句。", "另一章节。"])
+        XCTAssertEqual(try inputs(retry).map { try ids(in: $0) }, [[2]])
+        let checkpoint = await reopenedStore.loadBatchCheckpoint(jobID: job.id, chunkID: job.chunks[0].id)
+        XCTAssertNil(checkpoint)
+    }
+
+    func testDirectBatchCanEnableModelReviewAndUseItsRevision() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport(chatResponses: [
+            #"{"sentences":[{"id":1,"translation":"第一稿。"}]}"#,
+            #"{"scores":{"accuracy":4,"completeness":5,"terminology":10,"fluency":8,"style":8},"issues":[],"revision_instructions":["补回主语"],"verdict":"revise","comment":"漏译主语。"}"#,
+            #"{"sentences":[{"id":1,"translation":"我是主语。"}]}"#
+        ])
+        let engine = pipeline(store, transport)
+        let settings = AppSettings(provider: .vllm, maxRetries: 1, batchModelReview: true)
+        let job = try await engine.createJob(name: "Review", sources: [.init(name: "01.txt", text: "First.")], series: false, settings: settings)
+        let result = try await engine.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(inputs(transport).count, 4)
+        XCTAssertTrue(inputs(transport)[2].contains("修订要求：补回主语"))
+        XCTAssertEqual(result.chunks[0].finalTranslation, "我是主语。")
+        XCTAssertEqual(result.chunks[0].reviewScore, 100)
+    }
 }
 
 private final class MockLMStudioTransport: LMStudioTransport, @unchecked Sendable {

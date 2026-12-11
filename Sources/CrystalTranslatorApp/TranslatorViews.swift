@@ -168,7 +168,9 @@ private struct NewJobView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            PageHeading(title: "创建翻译任务", subtitle: "导入一个或多个 UTF 文本文件，任务将逐片段自动翻译、审校并持续保存。")
+            PageHeading(title: "创建翻译任务", subtitle: model.settings.translationWorkflow == .batch
+                ? "导入 TXT 文件后直接分批翻译，已通过校验的片段持续保存。"
+                : "导入 TXT 文件后生成通读大纲，再逐片段翻译和审校。")
             VStack(spacing: 15) {
                 Image(systemName: "doc.text.magnifyingglass").font(.system(size: 38)).foregroundStyle(.tint)
                 Text("将 .txt 文件拖到这里").font(.title3.weight(.semibold))
@@ -356,6 +358,9 @@ private struct ProgressDashboard: View {
                         }
                         .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 4)
                         phaseStrip(job)
+                        if let error = job.error {
+                            Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                        }
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
                                 Text("片段地图").font(.headline)
@@ -417,7 +422,7 @@ private struct ProgressDashboard: View {
     }
 
     private func phaseStrip(_ job: TranslationJob) -> some View {
-        let phases = ["通读大纲", "预读记忆", "翻译", "评审", "合并"]
+        let phases = job.workflow == .batch ? ["编号分批", "翻译与质检", "合并"] : ["通读大纲", "预读记忆", "翻译", "评审", "合并"]
         return HStack(spacing: 0) {
             ForEach(Array(phases.enumerated()), id: \.offset) { index, phase in
                 HStack(spacing: 7) {
@@ -441,6 +446,9 @@ private struct ProgressDashboard: View {
     }
 
     private func phaseIndex(_ job: TranslationJob) -> Int {
+        if job.workflow == .batch {
+            return job.status == .queued ? 0 : (job.status == .completed ? 2 : 1)
+        }
         if job.status == .queued || job.status == .planning || job.status == .awaitingGuide { return 0 }
         if job.completedCount == 0 { return 1 }
         if job.completedCount < job.chunks.count { return 3 }
@@ -501,7 +509,8 @@ private struct ModelOutputPanel: View {
         case "大纲初读": return .initialRead
         case "翻译模型": return .translation
         case "审校": return .review
-        default: return job.guide != nil && model.latestOutputRole == nil ? .translation : .outline
+        default:
+            return job.workflow == .batch || (job.guide != nil && model.latestOutputRole == nil) ? .translation : .outline
         }
     }
 
@@ -524,7 +533,8 @@ private struct ModelOutputPanel: View {
         return VStack(alignment: .leading, spacing: 10) {
             Label("模型输出", systemImage: "text.bubble").font(.headline)
             Picker("输出阶段", selection: $stage) {
-                ForEach(Stage.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                let stages: [Stage] = job.workflow == .batch ? [.follow, .translation, .review] : Stage.allCases
+                ForEach(stages, id: \.self) { Text($0.rawValue).tag($0) }
             }
             .pickerStyle(.segmented)
             .labelsHidden()
@@ -916,6 +926,9 @@ private struct ChunkPreviewView: View {
                                     .buttonStyle(.borderedProminent)
                                     .disabled(model.isJobActive(job.id))
                             }
+                            if let failure = chunk.translationFailure {
+                                Label(failure, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                            }
                             comparison(source: chunk.source, translation: selectedTranslation(chunk))
                             if !chunk.summary.isEmpty {
                                 VStack(alignment: .leading, spacing: 6) {
@@ -1143,7 +1156,7 @@ private struct GuideEditorView: View {
         Group {
             if let job {
                 Form {
-                    Section("作品大纲") {
+                    Section(job.workflow == .batch ? "作品与翻译参考" : "作品大纲") {
                         TextField("中文标题", text: $guide.titleZh)
                         TextField("原文语言", text: $guide.sourceLanguage)
                         TextField("体裁", text: $guide.genre)
@@ -1229,7 +1242,9 @@ private struct GuideEditorView: View {
                     HStack {
                         Text("修改后的专名会用于后续片段。").font(.caption).foregroundStyle(.secondary)
                         Spacer()
-                        Button("保存大纲与术语") { Task { await model.updateGuide(guide) } }.buttonStyle(.borderedProminent).disabled(model.isJobActive(job.id))
+                        Button(job.workflow == .batch ? "保存翻译参考与术语" : "保存大纲与术语") {
+                            Task { await model.updateGuide(guide) }
+                        }.buttonStyle(.borderedProminent).disabled(model.isJobActive(job.id))
                     }
                 }
                 .formStyle(.grouped)
@@ -1253,7 +1268,10 @@ private struct MemoryHistoryView: View {
 
     var body: some View {
         Group {
-            if let job {
+            if let job, job.workflow == .batch {
+                ContentUnavailableView("直接分批翻译", systemImage: "text.book.closed",
+                    description: Text("片段提示词使用原文前后文与当前术语。需要累计剧情记忆时，可以为新任务选择先通读大纲。"))
+            } else if let job {
                 let history = job.memoryHistory
                 let chosen = history.indices.contains(Int(snapshotIndex)) ? history[Int(snapshotIndex)] : nil
                 VStack(alignment: .leading, spacing: 14) {
@@ -1493,8 +1511,16 @@ struct SettingsView: View {
                 LabeledContent("翻译温度") { Slider(value: $model.settings.translatorTemperature, in: 0...(model.settings.provider == .lmStudio ? 0.5 : 1), step: 0.1).frame(maxWidth: 260); Text(model.settings.translatorTemperature.formatted(.number.precision(.fractionLength(1)))) }
             }
             Section("翻译流程") {
-                Toggle("逐句 JSON 翻译", isOn: $model.settings.sentenceAlignedTranslation)
-                Text("按句编号翻译和审校，译文自动恢复原文段落。适用于支持结构化输出的模型。")
+                Picker("新任务翻译方式", selection: $model.settings.translationWorkflow) {
+                    Text("直接分批翻译").tag(TranslationWorkflow.batch)
+                    Text("先通读大纲").tag(TranslationWorkflow.outline)
+                }
+                if model.settings.translationWorkflow == .batch {
+                    Toggle("分批翻译后使用模型审校", isOn: $model.settings.batchModelReview)
+                } else {
+                    Toggle("逐句 JSON 翻译", isOn: $model.settings.sentenceAlignedTranslation)
+                }
+                Text("直接分批翻译会按句编号，以原文前后文和术语为参考。同一章节的片段也可并行。")
                     .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("新任务片段上限") {
                     Stepper("\(model.settings.maxChunkCharacters.formatted()) 字", value: $model.settings.maxChunkCharacters, in: 2_000...32_768, step: 512)
@@ -1510,7 +1536,7 @@ struct SettingsView: View {
                         Text("\(limit)").tag(limit)
                     }
                 }
-                Text("通读大纲的初读、不同文件的翻译及各片段的审校可并行。大纲合并和同一文件的翻译按原文顺序执行。")
+                Text("通读大纲模式下，同一文件的翻译按原文顺序执行。")
                     .font(.caption).foregroundStyle(.secondary)
                 LabeledContent("通过分数") { Stepper("\(model.settings.passScore)", value: $model.settings.passScore, in: 0...100, step: 5) }
                 LabeledContent("最大重试次数") { Stepper("\(model.settings.maxRetries)", value: $model.settings.maxRetries, in: 0...5) }

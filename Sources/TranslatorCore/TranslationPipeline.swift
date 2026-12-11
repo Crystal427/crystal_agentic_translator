@@ -53,13 +53,20 @@ public struct TranslationPipeline: Sendable {
     }
 
     public func createJob(name: String, sources: [SourceDocument], series: Bool, settings: AppSettings) async throws -> TranslationJob {
-        let modelContext = settings.provider == .vllm ? settings.controllerContext
-            : min(settings.controllerContext, settings.effectiveTranslatorContext)
+        let direct = settings.translationWorkflow == .batch
+        let modelContext = if settings.provider == .vllm {
+            settings.controllerContext
+        } else if direct {
+            settings.batchModelReview ? min(settings.controllerContext, settings.effectiveTranslatorContext)
+                : settings.effectiveTranslatorContext
+        } else {
+            min(settings.controllerContext, settings.effectiveTranslatorContext)
+        }
         // A review can include both the source and its translation as well as adjacent text.
         // Budget for both, with space for carryover and instructions.
         let contextAfterInstructions = max(0, max(0, modelContext) - 4_096)
-        let contextAfterMemory = max(0, contextAfterInstructions - settings.memoryMaxCharacters)
-        let contentBudget = max(0, contextAfterMemory - settings.summaryMaxCharacters)
+        let contentBudget = direct ? contextAfterInstructions
+            : max(0, max(0, contextAfterInstructions - settings.memoryMaxCharacters) - settings.summaryMaxCharacters)
         var normalizedSources: [SourceDocument] = []
         var chunks: [TranslationChunk] = []
         var documentSections: [DocumentSection] = []
@@ -75,7 +82,7 @@ public struct TranslationPipeline: Sendable {
             let adjacentCharacters = Int(min(Double(max(0, settings.contextCharacters)), adjacentLimit))
             let remainingBudget = Double(contentBudget) - 2 * Double(adjacentCharacters) * sourceDensity
             let alignmentDensity: Double
-            if settings.sentenceAlignedTranslation {
+            if direct || settings.sentenceAlignedTranslation {
                 let sentenceEstimate = normalized.reduce(into: 1) { count, character in
                     if character.isNewline || "。！？.!?".contains(character) { count += 1 }
                 }
@@ -114,7 +121,10 @@ public struct TranslationPipeline: Sendable {
             }
         }
         guard !normalizedSources.isEmpty, !chunks.isEmpty else { throw TranslationPipelineError.noSourceText }
-        var job = TranslationJob(name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? normalizedSources[0].name : name, series: series, sourceFiles: normalizedSources, chunks: chunks, sections: documentSections)
+        let jobName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? normalizedSources[0].name : name
+        let guide = direct ? TranslationGuide(genre: settings.genre) : nil
+        var job = TranslationJob(name: jobName, series: series, sourceFiles: normalizedSources, chunks: chunks,
+                                 sections: documentSections, guide: guide, workflow: settings.translationWorkflow)
         job.updatedAt = .now
         try await store.save(job)
         return job
@@ -124,12 +134,19 @@ public struct TranslationPipeline: Sendable {
         guard var job = try await store.loadJob(id: jobID) else { throw TranslationPipelineError.missingJob }
         do {
             try Task.checkCancellation()
+            let direct = job.workflow == .batch
             for index in job.chunks.indices {
                 if job.chunks[index].status == .translating { job.chunks[index].status = .scouted }
                 if job.chunks[index].status == .reviewing { job.chunks[index].status = .translated }
+                if direct, job.chunks[index].translationFailure != nil {
+                    job.chunks[index].status = .scouted
+                    job.chunks[index].explicitRetryPending = true
+                    job.chunks[index].translationFailure = nil
+                    job.chunks[index].needsHumanReview = false
+                }
             }
             if job.startedAt == nil { job.startedAt = .now }
-            if job.guide == nil {
+            if !direct, job.guide == nil {
                 job.status = .planning
                 try await persist(job, event: "开始通读并生成翻译大纲", onEvent: onEvent)
                 try await generateGuide(for: &job, settings: settings, onEvent: onEvent)
@@ -139,23 +156,27 @@ public struct TranslationPipeline: Sendable {
                     return job
                 }
             }
-            guard job.guide != nil else { throw TranslationPipelineError.missingGuide }
+            if direct, job.guide == nil { job.guide = TranslationGuide(genre: settings.genre) }
             job.status = .running
-            try await persist(job, event: "开始分批翻译", onEvent: onEvent)
+            job.error = nil
+            try await persist(job, event: direct ? "开始按编号直接分批翻译" : "开始分批翻译", onEvent: onEvent)
 
             while true {
                 try Task.checkCancellation()
                 let pending = job.chunks.indices.filter { ![.done, .flagged].contains(job.chunks[$0].status) }
                 guard !pending.isEmpty else { break }
                 let batch = Array(pending.prefix(max(settings.batchSize, settings.requestConcurrency)))
-                try await scout(batch: batch, job: &job, settings: settings, onEvent: onEvent)
+                if direct {
+                    for index in batch where job.chunks[index].status == .pending { job.chunks[index].status = .scouted }
+                } else {
+                    try await scout(batch: batch, job: &job, settings: settings, onEvent: onEvent)
+                }
                 try await translateAndReview(batch: batch, job: &job, settings: settings, onEvent: onEvent)
-                job.updatedAt = .now
-                try await store.save(job)
             }
-            job.status = .completed
-            job.error = nil
-            try await persist(job, event: "翻译任务完成", onEvent: onEvent)
+            let unresolved = job.chunks.filter { $0.translationFailure != nil }.count
+            job.status = unresolved == 0 ? .completed : .failed
+            job.error = unresolved == 0 ? nil : "\(unresolved) 个片段仍缺少完整译文。重新运行可继续补译。"
+            try await persist(job, event: job.error ?? "翻译任务完成", onEvent: onEvent)
             return job
         } catch is CancellationError {
             for index in job.chunks.indices {
@@ -206,12 +227,14 @@ public struct TranslationPipeline: Sendable {
         let attempt = TranslationAttempt(translation: translation, origin: .manualEdit, automaticChecks: report.findings, temperature: 0)
         job.chunks[index].attempts.append(attempt)
         job.chunks[index].explicitRetryPending = nil
+        job.chunks[index].translationFailure = nil
         job.chunks[index].finalTranslation = translation
         job.chunks[index].reviewScore = nil
         job.chunks[index].needsHumanReview = false
         job.chunks[index].status = .done
         job.updatedAt = .now
         try await store.save(job)
+        if job.workflow == .batch { await store.removeBatchCheckpoint(jobID: jobID, chunkID: chunk.id) }
         return job
     }
 
@@ -221,6 +244,8 @@ public struct TranslationPipeline: Sendable {
             job.chunks[index].translationNotes.append("用户重译要求：\(note)")
         }
         job.chunks[index].status = .scouted
+        if job.workflow == .batch { await store.removeBatchCheckpoint(jobID: jobID, chunkID: job.chunks[index].id) }
+        job.chunks[index].translationFailure = nil
         job.chunks[index].explicitRetryPending = true
         job.chunks[index].retryCycleStartIndex = job.chunks[index].attempts.count
         job.chunks[index].needsHumanReview = false
@@ -752,8 +777,15 @@ public struct TranslationPipeline: Sendable {
                 try await ModelScheduler.prepare(role: "translator", settings: settings, client: client)
                 try await translateChunks(requiringTranslation, job: &job, settings: settings, onEvent: onEvent)
             }
-            try await ModelScheduler.prepare(role: "controller", settings: settings, client: client)
-            try await reviewChunks(remaining, job: &job, settings: settings, onEvent: onEvent)
+            if remaining.contains(where: {
+                guard let draft = job.chunks[$0].latestAttempt else { return false }
+                return job.chunks[$0].status != .flagged && draft.review == nil
+            }) {
+                if job.workflow == .outline || settings.batchModelReview {
+                    try await ModelScheduler.prepare(role: "controller", settings: settings, client: client)
+                }
+                try await reviewChunks(remaining, job: &job, settings: settings, onEvent: onEvent)
+            }
             remaining = remaining.filter { job.chunks[$0].status == .scouted }
         }
     }
@@ -763,46 +795,83 @@ public struct TranslationPipeline: Sendable {
         let tokens: Int
     }
 
+    private enum ChunkTranslationResult: Sendable {
+        case draft(ChunkTranslation)
+        case incomplete(BatchCoverageFailure)
+    }
+
     private func translateChunks(_ indices: [Int], job: inout TranslationJob, settings: AppSettings, onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws {
         let guide = job.guide ?? TranslationGuide()
+        let direct = job.workflow == .batch
         let jobID = job.id
         let total = job.chunks.count
-        try await withThrowingTaskGroup(of: (Int, ChunkTranslation).self) { group in
+        try await withThrowingTaskGroup(of: (Int, ChunkTranslationResult).self) { group in
             var pending = indices
-            var activeFiles: Set<Int> = []
+            var activeLanes: Set<Int> = []
             var failure: Error?
             while true {
                 if Task.isCancelled || failure != nil { group.cancelAll() }
-                let activeBeforeScheduling = activeFiles.count
-                // The next chunk in a file can start once its predecessor's draft is saved.
-                while !Task.isCancelled, failure == nil, activeFiles.count < settings.requestConcurrency,
-                      let offset = pending.firstIndex(where: { !activeFiles.contains(job.chunks[$0].fileIndex) }) {
+                let activeBeforeScheduling = activeLanes.count
+                // Outline mode reads the preceding draft. Direct batches only read source context.
+                while !Task.isCancelled, failure == nil, activeLanes.count < settings.requestConcurrency,
+                      let offset = pending.firstIndex(where: { !activeLanes.contains(direct ? $0 : job.chunks[$0].fileIndex) }) {
                     let index = pending.remove(at: offset)
                     let chunk = job.chunks[index]
-                    let previous = previousTranslation(for: chunk, in: job)
-                    activeFiles.insert(chunk.fileIndex)
+                    let previous = direct ? "" : previousTranslation(for: chunk, in: job)
+                    let chunkGuide = direct ? batchGuide(guide, for: chunk, settings: settings) : guide
+                    activeLanes.insert(direct ? index : chunk.fileIndex)
                     job.chunks[index].status = .translating
                     group.addTask {
-                        let result = try await translateChunk(chunk, previous: previous, guide: guide, total: total,
-                                                              settings: settings, jobID: jobID, onEvent: onEvent)
-                        return (index, result)
+                        do {
+                            let draft = try await translateChunk(chunk, previous: previous, guide: chunkGuide, total: total,
+                                settings: settings, jobID: jobID, direct: direct, onEvent: onEvent)
+                            return (index, .draft(draft))
+                        } catch let failure as BatchCoverageFailure {
+                            return (index, .incomplete(failure))
+                        }
                     }
                 }
-                if activeFiles.count > activeBeforeScheduling { try await store.save(job) }
+                if !direct, activeLanes.count > activeBeforeScheduling { try await store.save(job) }
                 // Even on pause, persist successful results that were already in flight.
                 guard let outcome = await group.nextResult() else { break }
                 guard case .success(let (index, result)) = outcome else {
                     if case .failure(let error) = outcome, failure == nil { failure = error }
                     continue
                 }
-                job.totalTokens += result.tokens
-                job.translatorTokens += result.tokens
-                job.chunks[index].attempts.append(result.attempt)
+                let previousOutput = job.chunks[index].finalTranslation
                 job.chunks[index].explicitRetryPending = nil
-                job.chunks[index].status = .translated
+                switch result {
+                case .draft(let draft):
+                    job.totalTokens += draft.tokens
+                    job.translatorTokens += draft.tokens
+                    job.chunks[index].attempts.append(draft.attempt)
+                    job.chunks[index].translationFailure = nil
+                    job.chunks[index].status = .translated
+                    if direct && !settings.batchModelReview {
+                        let chunk = job.chunks[index]
+                        let report = qualityReport(chunk, attempt: draft.attempt, previous: "",
+                            guide: batchGuide(guide, for: chunk, settings: settings), settings: settings)
+                        applyBatchQuality(TranslationQuality.fallbackReview(for: report), to: &job.chunks[index], settings: settings)
+                    }
+                case .incomplete(let failure):
+                    job.totalTokens += failure.tokens
+                    job.translatorTokens += failure.tokens
+                    let message = failure.localizedDescription
+                    job.chunks[index].translationFailure = message
+                    job.chunks[index].status = .flagged
+                    job.chunks[index].needsHumanReview = true
+                    onEvent(.log(jobID: jobID, message: message))
+                }
                 job.updatedAt = .now
-                try await store.save(job)
-                activeFiles.remove(job.chunks[index].fileIndex)
+                if direct {
+                    try await store.saveBatchProgress(job, at: index, outputChanged: previousOutput != job.chunks[index].finalTranslation)
+                    if case .draft = result {
+                        await store.removeBatchCheckpoint(jobID: jobID, chunkID: job.chunks[index].id)
+                    }
+                } else {
+                    try await store.save(job)
+                }
+                activeLanes.remove(direct ? index : job.chunks[index].fileIndex)
                 onEvent(.chunk(jobID: jobID, chunkIndex: job.chunks[index].index))
             }
             try Task.checkCancellation()
@@ -811,7 +880,8 @@ public struct TranslationPipeline: Sendable {
     }
 
     private func translateChunk(_ chunk: TranslationChunk, previous: String, guide: TranslationGuide, total: Int,
-                                settings: AppSettings, jobID: UUID, onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws -> ChunkTranslation {
+                                settings: AppSettings, jobID: UUID, direct: Bool,
+                                onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws -> ChunkTranslation {
         try Task.checkCancellation()
         let cycleStart = min(chunk.attempts.count, max(0, chunk.retryCycleStartIndex ?? 0))
         let attemptNumber = max(1, chunk.attempts.count - cycleStart + 1)
@@ -824,6 +894,10 @@ public struct TranslationPipeline: Sendable {
         let splitForRetry = attemptNumber >= 3
             && chunk.latestAttempt?.review?.automaticChecks.contains(where: \.hard) == true
             && chunk.source.count > 2_500
+        if direct {
+            return try await translateBatch(chunk, guide: guide, settings: settings, temperature: temperature,
+                maxBatchCharacters: splitForRetry ? 2_500 : nil, revisions: revisions, jobID: jobID, onEvent: onEvent)
+        }
         if splitForRetry {
             onEvent(.log(jobID: jobID, message: "第\(chunk.index + 1)段连续出现硬伤，降级为约2500字分段翻译"))
         }
@@ -913,6 +987,132 @@ public struct TranslationPipeline: Sendable {
         return ChunkTranslation(attempt: attempt, tokens: tokens)
     }
 
+    private struct BatchCoverageFailure: LocalizedError {
+        let chunkIndex: Int
+        let missingIDs: [Int]
+        let tokens: Int
+        let reason: String?
+
+        var errorDescription: String? {
+            let ids = missingIDs.prefix(8).map(String.init).joined(separator: "、")
+            let more = missingIDs.count > 8 ? "等 \(missingIDs.count) 句" : ""
+            let coverage = "第 \(chunkIndex + 1) 段补译后仍缺少句子 \(ids)\(more)。"
+            return reason.map { coverage + " " + $0 } ?? coverage
+        }
+    }
+
+    private func batchGuide(_ guide: TranslationGuide, for chunk: TranslationChunk, settings: AppSettings) -> TranslationGuide {
+        var result = guide
+        let configured = settings.sourceLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detected = detectLanguage(chunk.source)
+        if !configured.isEmpty, configured.lowercased() != "auto" {
+            result.sourceLanguage = configured
+        } else if detected != "未知语言" || guide.sourceLanguage.isEmpty {
+            result.sourceLanguage = detected
+        }
+        return result
+    }
+
+    private func translateBatch(
+        _ chunk: TranslationChunk, guide: TranslationGuide, settings: AppSettings, temperature: Double,
+        maxBatchCharacters: Int?, revisions: [String], jobID: UUID, onEvent: @escaping @Sendable (PipelineEvent) -> Void
+    ) async throws -> ChunkTranslation {
+        let plan = AlignedSentencePlan(source: chunk.source, language: guide.sourceLanguage)
+        guard !plan.sentences.isEmpty else { throw TranslationPipelineError.noSourceText }
+        let role = "翻译模型"
+        let reference = PromptBuilder.translator(chunk: chunk, previousTranslation: "", guide: guide, settings: settings,
+            revisionInstructions: revisions, alignedSentences: plan.sentences, independent: true)
+        let checkpointDigest = digest([
+            chunk.latestAttempt?.id.uuidString ?? "", String(settings.contextCharacters), reference.system, reference.user
+        ].joined(separator: "\u{0}"))
+        var accepted: [Int: AlignedSentencePlan.Response.Entry] = [:]
+        if let checkpoint = await store.loadBatchCheckpoint(jobID: jobID, chunkID: chunk.id),
+           checkpoint.digest == checkpointDigest {
+            for entry in checkpoint.entries { accepted[entry.id] = entry }
+        }
+        var pending = plan.batches(maxCharacters: maxBatchCharacters)
+            .map { $0.filter { accepted[$0.id] == nil } }.filter { !$0.isEmpty }
+        var tokens = 0
+        var lastFailure: String?
+        for round in 0..<3 {
+            var next: [[AlignedSentencePlan.Sentence]] = []
+            for sentences in pending {
+                try Task.checkCancellation()
+                var input = chunk
+                input.source = sentences.map(\.source).joined(separator: "\n")
+                let sourceStart = sentences[0].id - 1
+                let sourceEnd = sentences[sentences.count - 1].id
+                // Keep local source context on each side of the requested range, including shortened retries.
+                let before = plan.sentences[..<sourceStart].reversed().lazy.map(\.source).prefix(3).reversed()
+                let after = plan.sentences[sourceEnd...].prefix(3).map(\.source)
+                let contextLimit = max(0, settings.contextCharacters)
+                input.previousTail = String(([chunk.previousTail] + before).joined(separator: "\n").suffix(contextLimit))
+                input.nextHead = String((after + [chunk.nextHead]).joined(separator: "\n").prefix(contextLimit))
+                let prompt = PromptBuilder.translator(chunk: input, previousTranslation: "", guide: guide, settings: settings,
+                    revisionInstructions: revisions, alignedSentences: sentences, independent: true)
+                let expectedIDs = Set(sentences.map(\.id))
+                let response: AlignedSentencePlan.Response
+                do {
+                    let result = try await requestJSON(
+                        AlignedSentencePlan.Response.self, prompt: prompt, model: settings.effectiveTranslatorModel,
+                        temperature: temperature, maxTokens: TranslationOutputBudget.maxTokens(source: input.source, provider: settings.provider) + 16 * sentences.count,
+                        contextLength: settings.effectiveTranslatorContext, reasoningEffort: "none", plannerReasoning: settings.translatorModelReasoning,
+                        schema: Schemas.alignedTranslation(sentenceCount: sentences.count, allowsPartial: true), jobID: jobID, role: role,
+                        chunkIndex: chunk.index, recoverEmptyCompletion: true,
+                        validate: { $0.batchStructureError(expectedIDs: expectedIDs) }, onEvent: onEvent
+                    )
+                    tokens += result.promptTokens + result.completionTokens
+                    response = result.value
+                } catch let failure as StructuredRequestFailure {
+                    tokens += failure.tokens
+                    lastFailure = "模型未返回可校验的编号译文。"
+                    response = .init(sentences: [])
+                } catch LMStudioError.insufficientContext(let required, let available) {
+                    let message = "第 \(chunk.index + 1) 段当前批次需要约 \(required) tokens，可用上下文为 \(available) tokens。"
+                    onEvent(.log(jobID: jobID, message: message))
+                    lastFailure = message
+                    response = .init(sentences: [])
+                } catch where isRecoverableGenerationError(error) {
+                    let missing = plan.sentences.map(\.id).filter { accepted[$0] == nil }
+                    throw BatchCoverageFailure(chunkIndex: chunk.index, missingIDs: missing, tokens: tokens,
+                        reason: WorkspaceDiaryStore.redact(error.localizedDescription))
+                }
+                let entries = response.usableBatchEntries
+                if !entries.isEmpty {
+                    for entry in entries { accepted[entry.id] = entry }
+                    // Save this response independently of the other in-flight fragments and later supplements.
+                    try await store.saveBatchCheckpoint(.init(digest: checkpointDigest, entries: Array(accepted.values)),
+                        jobID: jobID, chunkID: chunk.id)
+                }
+                let missing = sentences.filter { accepted[$0.id] == nil }
+                guard !missing.isEmpty, round < 2 else { continue }
+                if round == 0, missing.count < sentences.count {
+                    next.append(missing)
+                } else if missing.count > 1 {
+                    let midpoint = missing.count / 2
+                    next.append(Array(missing[..<midpoint]))
+                    next.append(Array(missing[midpoint...]))
+                } else {
+                    next.append(missing)
+                }
+            }
+            guard !next.isEmpty else { break }
+            pending = next
+            let remaining = next.reduce(0) { $0 + $1.count }
+            let message = "第 \(chunk.index + 1) 段补译第 \(round + 1)/2 轮，剩余 \(remaining) 句，分 \(next.count) 批。"
+            onEvent(.log(jobID: jobID, message: message))
+            onEvent(.streamReset(jobID: jobID, role: role, chunkIndex: chunk.index, message: message))
+        }
+        let missing = plan.sentences.map(\.id).filter { accepted[$0] == nil }
+        guard missing.isEmpty else {
+            throw BatchCoverageFailure(chunkIndex: chunk.index, missingIDs: missing, tokens: tokens, reason: lastFailure)
+        }
+        let result = plan.assemble(.init(sentences: Array(accepted.values)))
+        var attempt = TranslationAttempt(translation: result.text, temperature: temperature)
+        attempt.sentencePairs = result.pairs
+        return ChunkTranslation(attempt: attempt, tokens: tokens)
+    }
+
     private struct ChunkReview: Sendable {
         let review: TranslationReview
         let snapshot: AgentOutputSnapshot?
@@ -921,11 +1121,13 @@ public struct TranslationPipeline: Sendable {
 
     private func reviewChunks(_ indices: [Int], job: inout TranslationJob, settings: AppSettings, onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws {
         let guide = job.guide ?? TranslationGuide()
+        let direct = job.workflow == .batch
+        let automaticOnly = direct && !settings.batchModelReview
         let jobID = job.id
         let total = job.chunks.count
         try await withThrowingTaskGroup(of: (Int, ChunkReview).self) { group in
             var pending = indices.filter {
-                guard let attempt = job.chunks[$0].latestAttempt else { return false }
+                guard job.chunks[$0].status != .flagged, let attempt = job.chunks[$0].latestAttempt else { return false }
                 return attempt.review == nil
             }
             let round = Set(pending.map { job.chunks[$0].index })
@@ -934,16 +1136,17 @@ public struct TranslationPipeline: Sendable {
             while true {
                 if Task.isCancelled || failure != nil { group.cancelAll() }
                 while !Task.isCancelled, failure == nil, active < settings.requestConcurrency, let offset = pending.firstIndex(where: {
-                    canReview(job.chunks[$0], in: job, round: round)
+                    direct || canReview(job.chunks[$0], in: job, round: round)
                 }) {
                     let index = pending.remove(at: offset)
                     let chunk = job.chunks[index]
                     guard let attempt = chunk.latestAttempt else { continue }
-                    let previous = previousTranslation(for: chunk, in: job)
+                    let previous = direct ? "" : previousTranslation(for: chunk, in: job)
+                    let chunkGuide = direct ? batchGuide(guide, for: chunk, settings: settings) : guide
                     job.chunks[index].status = .reviewing
                     group.addTask {
-                        let result = try await reviewChunk(chunk, attempt: attempt, previous: previous, guide: guide,
-                                                           total: total, settings: settings, jobID: jobID, onEvent: onEvent)
+                        let result = try await reviewChunk(chunk, attempt: attempt, previous: previous, guide: chunkGuide,
+                            total: total, settings: settings, jobID: jobID, automaticOnly: automaticOnly, onEvent: onEvent)
                         return (index, result)
                     }
                     active += 1
@@ -957,10 +1160,19 @@ public struct TranslationPipeline: Sendable {
                 job.totalTokens += result.tokens
                 job.controllerTokens += result.tokens
                 if let snapshot = result.snapshot { storeAgentSnapshot(snapshot, in: &job) }
-                applyReview(result.review, to: &job.chunks[index], settings: settings)
+                let previousOutput = job.chunks[index].finalTranslation
+                if automaticOnly {
+                    applyBatchQuality(result.review, to: &job.chunks[index], settings: settings)
+                } else {
+                    applyReview(result.review, to: &job.chunks[index], settings: settings)
+                }
                 job.updatedAt = .now
-                try await store.save(job)
-                onEvent(.snapshot(jobID: jobID, role: "审校", chunkOutput: result.snapshot))
+                if direct {
+                    try await store.saveBatchProgress(job, at: index, outputChanged: previousOutput != job.chunks[index].finalTranslation)
+                } else {
+                    try await store.save(job)
+                }
+                if !automaticOnly { onEvent(.snapshot(jobID: jobID, role: "审校", chunkOutput: result.snapshot)) }
                 onEvent(.chunk(jobID: jobID, chunkIndex: job.chunks[index].index))
             }
             try Task.checkCancellation()
@@ -968,14 +1180,9 @@ public struct TranslationPipeline: Sendable {
         }
     }
 
-    private func reviewChunk(_ chunk: TranslationChunk, attempt: TranslationAttempt, previous: String, guide: TranslationGuide,
-                             total: Int, settings: AppSettings, jobID: UUID,
-                             onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws -> ChunkReview {
-        try Task.checkCancellation()
-        let role = "审校"
-        onEvent(.activity(jobID: jobID, role: role, action: "评审第 \(chunk.index + 1)/\(total) 个片段", chunkIndex: chunk.index))
-        defer { onEvent(.streamFinished(jobID: jobID, role: role, chunkIndex: chunk.index)) }
-        let report = TranslationQuality.inspect(
+    private func qualityReport(_ chunk: TranslationChunk, attempt: TranslationAttempt, previous: String,
+                               guide: TranslationGuide, settings: AppSettings) -> QualityReport {
+        TranslationQuality.inspect(
             source: chunk.source,
             translation: attempt.translation,
             sourceLanguage: guide.sourceLanguage,
@@ -986,6 +1193,20 @@ public struct TranslationPipeline: Sendable {
             // Aligned assembly already places paragraph breaks and removes recognized sentence wraps.
             checksParagraphLayout: attempt.sentencePairs == nil
         )
+    }
+
+    private func reviewChunk(_ chunk: TranslationChunk, attempt: TranslationAttempt, previous: String, guide: TranslationGuide,
+                             total: Int, settings: AppSettings, jobID: UUID,
+                             automaticOnly: Bool,
+                             onEvent: @escaping @Sendable (PipelineEvent) -> Void) async throws -> ChunkReview {
+        try Task.checkCancellation()
+        let report = qualityReport(chunk, attempt: attempt, previous: previous, guide: guide, settings: settings)
+        if automaticOnly {
+            return ChunkReview(review: TranslationQuality.fallbackReview(for: report), snapshot: nil, tokens: 0)
+        }
+        let role = "审校"
+        onEvent(.activity(jobID: jobID, role: role, action: "评审第 \(chunk.index + 1)/\(total) 个片段", chunkIndex: chunk.index))
+        defer { onEvent(.streamFinished(jobID: jobID, role: role, chunkIndex: chunk.index)) }
         if !report.hardFailures.isEmpty {
             return ChunkReview(review: TranslationQuality.fallbackReview(for: report), snapshot: nil, tokens: 0)
         }
@@ -1035,6 +1256,25 @@ public struct TranslationPipeline: Sendable {
                 }
             }
             return ChunkReview(review: review, snapshot: nil, tokens: 0)
+        }
+    }
+
+    private func applyBatchQuality(_ review: TranslationReview, to chunk: inout TranslationChunk, settings: AppSettings) {
+        guard let index = chunk.attempts.indices.last else { return }
+        var localReview = review
+        localReview.comment = "已完成本地质检。"
+        chunk.attempts[index].review = localReview
+        let start = min(index, max(0, chunk.retryCycleStartIndex ?? 0))
+        // The local score ranks drafts within this cycle. It isn't a model review score.
+        let best = bestAttempt(for: chunk, startingAt: start) ?? chunk.attempts[index]
+        chunk.finalTranslation = best.translation
+        chunk.reviewScore = nil
+        let needsRetry = review.automaticChecks.contains(where: \.hard)
+        if needsRetry, index - start < settings.maxRetries {
+            chunk.status = .scouted
+        } else {
+            chunk.needsHumanReview = best.review?.automaticChecks.isEmpty == false
+            chunk.status = chunk.needsHumanReview ? .flagged : .done
         }
     }
 
@@ -1381,6 +1621,7 @@ public struct TranslationPipeline: Sendable {
         jobID: UUID,
         role: String,
         chunkIndex: Int? = nil,
+        recoverEmptyCompletion: Bool = false,
         validate: ((T) -> String?)? = nil,
         onEvent: @escaping @Sendable (PipelineEvent) -> Void
     ) async throws -> (value: T, promptTokens: Int, completionTokens: Int, rawJSON: String, structuredJSON: String) {
@@ -1436,7 +1677,7 @@ public struct TranslationPipeline: Sendable {
                     guard isRecoverableGenerationError(error) else { throw error }
                 } else {
                     if case LMStudioError.http(let status, _) = error, status == 401 || status == 403 { throw error }
-                    if case LMStudioError.emptyCompletion = error { throw error }
+                    if case LMStudioError.emptyCompletion = error, !recoverEmptyCompletion { throw error }
                     if case LMStudioError.providerStreamError = error { throw error }
                 }
                 lastError = error
@@ -1444,7 +1685,7 @@ public struct TranslationPipeline: Sendable {
                     promptTokens += usedPrompt
                     completionTokens += usedCompletion
                     if finish == "length" { effort = .off }
-                    if hadValidationFailure {
+                    if hadValidationFailure || recoverEmptyCompletion {
                         lastError = StructuredRequestFailure(role: role, error: error, tokens: promptTokens + completionTokens)
                     }
                 }
@@ -1495,10 +1736,10 @@ public struct TranslationPipeline: Sendable {
 }
 
 private enum Schemas {
-    static func alignedTranslation(sentenceCount: Int) -> [String: Any] {
+    static func alignedTranslation(sentenceCount: Int, allowsPartial: Bool = false) -> [String: Any] {
         ["name": "aligned_translation", "strict": true,
          "schema": ["type": "object", "properties": [
-            "sentences": ["type": "array", "minItems": sentenceCount, "maxItems": sentenceCount,
+            "sentences": ["type": "array", "minItems": allowsPartial ? 0 : sentenceCount, "maxItems": sentenceCount,
                           "items": ["type": "object", "properties": ["id": ["type": "integer"], "translation": string],
                                     "required": ["id", "translation"], "additionalProperties": false]]
          ], "required": ["sentences"], "additionalProperties": false]]

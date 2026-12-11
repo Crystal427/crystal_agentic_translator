@@ -70,7 +70,7 @@ public actor JobStore {
             try write(Data(file.text.utf8), to: directory.appendingPathComponent("source").appendingPathComponent(String(format: "%02d-%@.txt", index + 1, safeName)))
         }
         for chunk in job.chunks {
-            try write(encoder.encode(chunk), to: directory.appendingPathComponent("chunks").appendingPathComponent(String(format: "%05d.json", chunk.index + 1)))
+            try writeChunk(chunk, in: directory)
         }
         if let guide = job.guide {
             try write(encoder.encode(guide), to: directory.appendingPathComponent("guide.json"))
@@ -80,13 +80,46 @@ public actor JobStore {
         for snapshot in job.memoryHistory {
             try write(Data(snapshot.text.utf8), to: directory.appendingPathComponent("memory").appendingPathComponent(String(format: "%05d.md", snapshot.afterChunk + 1)))
         }
-        for (index, file) in job.sourceFiles.enumerated() {
-            let output = mergedOutput(for: job, fileIndex: index)
-            let base = URL(fileURLWithPath: file.name).deletingPathExtension().lastPathComponent
-            let safeBase = String(base.filter { $0.isLetter || $0.isNumber || " .-_".contains($0) }.prefix(100))
-            let outputName = String(format: "%02d-%@.zh.txt", index + 1, safeBase.isEmpty ? "source" : safeBase)
-            try write(Data(output.utf8), to: directory.appendingPathComponent("output").appendingPathComponent(outputName))
-        }
+        for index in job.sourceFiles.indices { try writeOutput(for: job, fileIndex: index, in: directory) }
+    }
+
+    /// The job snapshot is authoritative. Refresh only the derived files affected by this result.
+    func saveBatchProgress(_ job: TranslationJob, at index: Int, outputChanged: Bool) throws {
+        let directory = jobDirectory(job.id)
+        let chunk = job.chunks[index]
+        try write(encoder.encode(job), to: directory.appendingPathComponent("job.json"))
+        try writeChunk(chunk, in: directory)
+        if outputChanged { try writeOutput(for: job, fileIndex: chunk.fileIndex, in: directory) }
+    }
+
+    func loadBatchCheckpoint(jobID: UUID, chunkID: UUID) -> BatchTranslationCheckpoint? {
+        guard let data = try? Data(contentsOf: batchCheckpointURL(jobID: jobID, chunkID: chunkID)) else { return nil }
+        return try? decoder.decode(BatchTranslationCheckpoint.self, from: data)
+    }
+
+    func saveBatchCheckpoint(_ checkpoint: BatchTranslationCheckpoint, jobID: UUID, chunkID: UUID) throws {
+        try write(encoder.encode(checkpoint), to: batchCheckpointURL(jobID: jobID, chunkID: chunkID))
+    }
+
+    func removeBatchCheckpoint(jobID: UUID, chunkID: UUID) {
+        try? fileManager.removeItem(at: batchCheckpointURL(jobID: jobID, chunkID: chunkID))
+    }
+
+    private func batchCheckpointURL(jobID: UUID, chunkID: UUID) -> URL {
+        jobDirectory(jobID).appendingPathComponent("batch").appendingPathComponent("\(chunkID).json")
+    }
+
+    private func writeChunk(_ chunk: TranslationChunk, in directory: URL) throws {
+        let name = String(format: "%05d.json", chunk.index + 1)
+        try write(encoder.encode(chunk), to: directory.appendingPathComponent("chunks").appendingPathComponent(name))
+    }
+
+    private func writeOutput(for job: TranslationJob, fileIndex: Int, in directory: URL) throws {
+        let output = mergedOutput(for: job, fileIndex: fileIndex)
+        let base = URL(fileURLWithPath: job.sourceFiles[fileIndex].name).deletingPathExtension().lastPathComponent
+        let safeBase = String(base.filter { $0.isLetter || $0.isNumber || " .-_".contains($0) }.prefix(100))
+        let name = String(format: "%02d-%@.zh.txt", fileIndex + 1, safeBase.isEmpty ? "source" : safeBase)
+        try write(Data(output.utf8), to: directory.appendingPathComponent("output").appendingPathComponent(name))
     }
 
     public func deleteJob(id: UUID) throws {

@@ -8,7 +8,7 @@ struct AlignedSentencePlan {
     }
 
     struct Response: Codable {
-        struct Entry: Codable {
+        struct Entry: Codable, Sendable {
             let id: Int
             let translation: String
         }
@@ -122,7 +122,30 @@ struct AlignedSentencePlan {
     }
 }
 
+struct BatchTranslationCheckpoint: Codable, Sendable {
+    let digest: String
+    let entries: [AlignedSentencePlan.Response.Entry]
+}
+
 struct SentenceTranslationPair: Codable, Equatable, Sendable {
     let source: String
     let translation: String
+}
+
+extension AlignedSentencePlan.Response {
+    func batchStructureError(expectedIDs: Set<Int>) -> String? {
+        var seen: Set<Int> = []
+        for entry in sentences {
+            guard expectedIDs.contains(entry.id) else { return "句子编号 \(entry.id) 不在本批输入中。" }
+            guard seen.insert(entry.id).inserted else { return "句子编号 \(entry.id) 重复。" }
+        }
+        return nil
+    }
+
+    var usableBatchEntries: [Entry] {
+        sentences.filter {
+            let text = $0.translation.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !text.isEmpty && !text.contains(where: \.isNewline)
+        }
+    }
 }

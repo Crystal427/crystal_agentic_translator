@@ -387,16 +387,17 @@ final class TranslatorAppModel {
                   let jobID = self.jobQueue.pendingIDs.first(where: { !deferredPlanningJobs.contains($0) }) {
                 var runSettings = self.settings
                 runSettings.pauseAfterOverview = false
+                let job = self.jobs.first(where: { $0.id == jobID })
                 let pipeline: TranslationPipeline
                 do {
-                    pipeline = try self.makePipeline()
+                    pipeline = try self.makePipeline(workflow: job?.workflow ?? .outline)
                 } catch {
                     let message = WorkspaceDiaryStore.redact(error.localizedDescription)
                     self.errorMessage = message
                     await self.recordDiary(level: .error, category: .queue, jobID: jobID, message: message)
                     break
                 }
-                if self.jobs.first(where: { $0.id == jobID })?.guide == nil {
+                if let job, job.workflow == .outline, job.guide == nil {
                     do {
                         try pipeline.validateInitialPlannerContext(settings: runSettings)
                     } catch {
@@ -495,7 +496,7 @@ final class TranslatorAppModel {
         guard let selectedJobID else { return }
         guard activityGuard.canMutate(selectedJobID) else { errorMessage = "当前任务运行中，暂停并等待停止后再发起重译。"; return }
         do {
-            _ = try await makePipeline().retranslate(jobID: selectedJobID, chunkIndex: chunkIndex, note: note)
+            _ = try await makePipeline(workflow: selectedJob?.workflow ?? .outline).retranslate(jobID: selectedJobID, chunkIndex: chunkIndex, note: note)
             await refresh()
             page = .progress
             startSelected()
@@ -625,13 +626,14 @@ final class TranslatorAppModel {
         if selectedJobID == jobID { currentActivity = message }
     }
 
-    private func makePipeline(requiringCredentials: Bool = true) throws -> TranslationPipeline {
+    private func makePipeline(requiringCredentials: Bool = true, workflow: TranslationWorkflow = .outline) throws -> TranslationPipeline {
         let modelClient: LMStudioClient
         if requiringCredentials {
-            if settings.effectiveControllerModel.isEmpty || settings.effectiveTranslatorModel.isEmpty {
+            let needsController = workflow == .outline || settings.batchModelReview
+            if settings.effectiveTranslatorModel.isEmpty || (needsController && settings.effectiveControllerModel.isEmpty) {
                 throw SettingsInputError.missingModel
             }
-            guard settings.hasValidContextLengths else {
+            guard settings.hasValidContextLengths(requiringController: needsController) else {
                 throw SettingsInputError.invalidContext
             }
             modelClient = try client()
