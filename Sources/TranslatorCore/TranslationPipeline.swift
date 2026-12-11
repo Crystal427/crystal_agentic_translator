@@ -1038,6 +1038,7 @@ public struct TranslationPipeline: Sendable {
             .map { $0.filter { accepted[$0.id] == nil } }.filter { !$0.isEmpty }
         var tokens = 0
         var lastFailure: String?
+        var contextLimit = max(0, settings.contextCharacters)
         for round in 0..<3 {
             var next: [[AlignedSentencePlan.Sentence]] = []
             for sentences in pending {
@@ -1049,7 +1050,6 @@ public struct TranslationPipeline: Sendable {
                 // Keep local source context on each side of the requested range, including shortened retries.
                 let before = plan.sentences[..<sourceStart].reversed().lazy.map(\.source).prefix(3).reversed()
                 let after = plan.sentences[sourceEnd...].prefix(3).map(\.source)
-                let contextLimit = max(0, settings.contextCharacters)
                 input.previousTail = String(([chunk.previousTail] + before).joined(separator: "\n").suffix(contextLimit))
                 input.nextHead = String((after + [chunk.nextHead]).joined(separator: "\n").prefix(contextLimit))
                 let prompt = PromptBuilder.translator(chunk: input, previousTranslation: "", guide: guide, settings: settings,
@@ -1072,11 +1072,13 @@ public struct TranslationPipeline: Sendable {
                     lastFailure = "模型未返回可校验的编号译文。"
                     response = .init(sentences: [])
                 } catch LMStudioError.insufficientContext(let required, let available) {
+                    contextLimit = 0
                     let message = "第 \(chunk.index + 1) 段当前批次需要约 \(required) tokens，可用上下文为 \(available) tokens。"
                     onEvent(.log(jobID: jobID, message: message))
                     lastFailure = message
                     response = .init(sentences: [])
                 } catch LMStudioError.providerContextExceeded {
+                    contextLimit = 0
                     lastFailure = "模型服务报告本批输入超出实际上下文。"
                     response = .init(sentences: [])
                 } catch where isRecoverableGenerationError(error) {

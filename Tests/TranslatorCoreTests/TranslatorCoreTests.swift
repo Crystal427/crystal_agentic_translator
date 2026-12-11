@@ -2746,6 +2746,13 @@ final class DirectBatchTranslationTests: XCTestCase {
         let result = try await engine.run(jobID: job.id, settings: settings)
         XCTAssertEqual(result.status, .completed)
         XCTAssertEqual(try inputs(base).map { try ids(in: $0) }, [[1], [2]])
+        for request in base.recordedRequests {
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any])
+            let messages = try XCTUnwrap(body["messages"] as? [[String: String]])
+            let system = try XCTUnwrap(messages.first?["content"])
+            XCTAssertFalse(system.contains("A bird") || system.contains("Another bird"),
+                "Context recovery must not reinsert the removed sentences in adjacent text")
+        }
         XCTAssertEqual(result.chunks[0].finalTranslation, "一只鸟。\n\n又一只鸟。")
     }
 
