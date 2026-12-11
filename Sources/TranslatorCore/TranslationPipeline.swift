@@ -238,7 +238,7 @@ public struct TranslationPipeline: Sendable {
         var plannerConfiguration = [
             settings.provider.rawValue, settings.effectiveControllerModel, String(settings.controllerContext),
             settings.controllerReasoning, String(settings.controllerTemperature), settings.targetLanguage,
-            settings.genre, settings.extraInstructions
+            settings.genre, settings.extraInstructions, "compact-guide-v1"
         ]
         if settings.provider == .vllm { plannerConfiguration.append(client.baseURL) }
         let plannerSystem = settings.systemPrompt(for: .planner)
@@ -262,6 +262,9 @@ public struct TranslationPipeline: Sendable {
         let plan: TranslationGuide
         if checkpoint?.pendingDrafts != nil || (checkpoint == nil && settings.requestConcurrency > 1) {
             let windows = try independentPlannerWindows(for: job, settings: settings)
+            if let saved = checkpoint, !Self.parallelCheckpointMatches(saved, windows: windows) {
+                checkpoint = nil
+            }
             if windows.count > 1 || checkpoint?.pendingDrafts != nil {
                 let state = checkpoint ?? PlannerCheckpoint(
                     sourceDigest: sourceDigest, configurationDigest: configurationDigest, nextFileIndex: 0,
@@ -617,6 +620,17 @@ public struct TranslationPipeline: Sendable {
             }
         }
         return evidence
+    }
+
+    private static func parallelCheckpointMatches(_ checkpoint: PlannerCheckpoint, windows: [PlannerWindow]) -> Bool {
+        guard checkpoint.completedWindows.count <= windows.count else { return false }
+        for (index, evidence) in checkpoint.completedWindows.enumerated() {
+            let window = windows[index]
+            if window.fileIndex != evidence.fileIndex || window.startOffset != evidence.startOffset || window.endOffset != evidence.endOffset {
+                return false
+            }
+        }
+        return true
     }
 
     private func plannerEvidence(_ window: PlannerWindow) -> PlannerWindowEvidence {

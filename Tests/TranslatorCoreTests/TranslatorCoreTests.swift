@@ -2109,6 +2109,43 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         XCTAssertFalse(reviewerPrompt.user.contains("：；"))
     }
 
+    func testResumedParallelOutlineDiscardsMismatchedWindowBoundaries() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let settings = AppSettings(provider: .vllm, controllerModel: "controller", translatorModel: "translator",
+                                   controllerContext: 4_096, concurrentRequests: 2, pauseAfterOverview: true)
+        let source = SourceDocument(name: "novel.txt", text: "冒頭の文。" + String(repeating: "物語が続く。", count: 500) + "末尾の文。")
+        let transport = MockLMStudioTransport()
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+        let job = try await pipeline.createJob(name: "Stale boundary", sources: [source], series: false, settings: settings)
+        let firstRun = try await pipeline.run(jobID: job.id, settings: settings)
+        let validCheckpoint = try XCTUnwrap(firstRun.plannerCheckpoint)
+        XCTAssertGreaterThan(validCheckpoint.completedWindows.count, 1)
+
+        var staleJob = job
+        let staleEvidence = PlannerWindowEvidence(
+            id: "0:0-10", fileIndex: 0, fileName: source.name, startOffset: 0, endOffset: 10, sectionIDs: [], sourceDigest: "stale"
+        )
+        staleJob.plannerCheckpoint = PlannerCheckpoint(
+            sourceDigest: validCheckpoint.sourceDigest,
+            configurationDigest: validCheckpoint.configurationDigest,
+            nextFileIndex: 0, nextOffset: 10,
+            mergedGuide: TranslationGuide(titleZh: "旧大纲"),
+            completedWindows: [staleEvidence],
+            pendingDrafts: [:]
+        )
+        try await store.save(staleJob)
+
+        let resumed = try await pipeline.run(jobID: job.id, settings: settings)
+        let checkpoint = try XCTUnwrap(resumed.plannerCheckpoint)
+        XCTAssertEqual(checkpoint.completedWindows.first?.startOffset, 0)
+        XCTAssertEqual(checkpoint.completedWindows.last?.endOffset, source.text.count)
+        for pair in zip(checkpoint.completedWindows, checkpoint.completedWindows.dropFirst()) {
+            XCTAssertEqual(pair.0.endOffset, pair.1.startOffset)
+        }
+    }
+
     func testSectionInsightUsesDocumentedJSONFieldNames() throws {
         let value = SectionInsight(sectionID: "file-0-section-1", sourceTitle: "第一夜", sectionType: "独立篇章", summary: "夜间故事。", evidence: "第一夜")
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: String])
