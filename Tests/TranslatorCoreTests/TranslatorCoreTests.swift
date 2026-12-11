@@ -2749,6 +2749,23 @@ final class DirectBatchTranslationTests: XCTestCase {
         XCTAssertEqual(result.chunks[0].finalTranslation, "一只鸟。\n\n又一只鸟。")
     }
 
+    func testAutomaticBatchLanguageUsesSavedTranslationReference() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let transport = MockLMStudioTransport(chatResponses: [#"{"sentences":[{"id":1,"translation":"鸟儿飞过森林。"}]}"#])
+        let engine = pipeline(store, transport)
+        let settings = AppSettings(provider: .vllm, sourceLanguage: "auto")
+        let job = try await engine.createJob(name: "French", sources: [.init(name: "01.txt", text: "Les oiseaux traversent la foret.")],
+            series: false, settings: settings)
+        var guide = try XCTUnwrap(job.guide)
+        guide.sourceLanguage = "法语"
+        _ = try await engine.updateGuide(jobID: job.id, guide: guide)
+        let result = try await engine.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertTrue(try XCTUnwrap(inputs(transport).first).contains("请将以下法语"))
+    }
+
     func testDirectBatchCanEnableModelReviewAndUseItsRevision() async throws {
         let root = tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }

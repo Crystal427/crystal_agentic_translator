@@ -218,9 +218,11 @@ public struct TranslationPipeline: Sendable {
         let chunk = job.chunks[index]
         let guide = job.guide ?? TranslationGuide()
         let configuredSourceLanguage = settings.sourceLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sourceLanguage = configuredSourceLanguage.caseInsensitiveCompare("auto") == .orderedSame
-            ? guide.sourceLanguage
-            : configuredSourceLanguage
+        let sourceLanguage = if job.workflow == .batch {
+            batchGuide(guide, for: chunk, settings: settings).sourceLanguage
+        } else {
+            configuredSourceLanguage.caseInsensitiveCompare("auto") == .orderedSame ? guide.sourceLanguage : configuredSourceLanguage
+        }
         let report = TranslationQuality.inspect(
             source: chunk.source,
             translation: translation,
@@ -1009,12 +1011,9 @@ public struct TranslationPipeline: Sendable {
     private func batchGuide(_ guide: TranslationGuide, for chunk: TranslationChunk, settings: AppSettings) -> TranslationGuide {
         var result = guide
         let configured = settings.sourceLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
-        let detected = detectLanguage(chunk.source)
-        if !configured.isEmpty, configured.lowercased() != "auto" {
-            result.sourceLanguage = configured
-        } else if detected != "未知语言" || guide.sourceLanguage.isEmpty {
-            result.sourceLanguage = detected
-        }
+        let saved = guide.sourceLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        result.sourceLanguage = [configured, saved].first { !$0.isEmpty && $0.caseInsensitiveCompare("auto") != .orderedSame }
+            ?? detectLanguage(chunk.source)
         return result
     }
 
