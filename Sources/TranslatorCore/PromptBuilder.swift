@@ -81,7 +81,7 @@ public enum PromptBuilder {
             existingText = """
 
             【已有大纲】（已有译名已锁定，不得更改）\(compactGuideJSON(existing))
-            更新 title_zh、style 和 rules；characters 和 terms 只返回本窗口新出现或有新别名的条目，不得更改已锁定译名。
+            更新 title_zh、style 和 rules；characters 只返回本窗口新出现或补充了性别、口吻、别名的条目，terms 只返回本窗口新出现的条目，不得更改已锁定译名。
             """
         } else {
             existingText = ""
