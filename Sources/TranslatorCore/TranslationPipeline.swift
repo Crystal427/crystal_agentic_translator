@@ -238,7 +238,7 @@ public struct TranslationPipeline: Sendable {
         var plannerConfiguration = [
             settings.provider.rawValue, settings.effectiveControllerModel, String(settings.controllerContext),
             settings.controllerReasoning, String(settings.controllerTemperature), settings.targetLanguage,
-            settings.genre, settings.extraInstructions, "compact-guide-v1"
+            settings.genre, settings.extraInstructions
         ]
         if settings.provider == .vllm { plannerConfiguration.append(client.baseURL) }
         let plannerSystem = settings.systemPrompt(for: .planner)
