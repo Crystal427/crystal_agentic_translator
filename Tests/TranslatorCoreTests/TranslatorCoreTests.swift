@@ -2146,6 +2146,25 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         }
     }
 
+    func testMixedScriptEnglishSourceRespectsLanguageSettingAndAutoDetection() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let minimalGuideJSON = #"{"title_zh":"异乡旅人","style":{"tone":"平实自然","dialogue":"自然口语"},"characters":[],"terms":[],"rules":["忠实原文"]}"#
+        let sourceText = String(repeating: "She walked down the quiet street thinking about home. ", count: 8) + "Someone whispered 「ありがとう」 in the dark."
+        for configured in ["auto", "英语"] {
+            let transport = MockLMStudioTransport { user in
+                user.contains("通读原文") ? minimalGuideJSON : nil
+            }
+            let settings = AppSettings(provider: .vllm, controllerModel: "controller", translatorModel: "translator",
+                                       pauseAfterOverview: true, sourceLanguage: configured)
+            let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+            let job = try await pipeline.createJob(name: "Mixed-(configured)", sources: [SourceDocument(name: "en.txt", text: sourceText)], series: false, settings: settings)
+            let planned = try await pipeline.run(jobID: job.id, settings: settings)
+            XCTAssertEqual(planned.guide?.sourceLanguage, "英语")
+        }
+    }
+
     func testSectionInsightUsesDocumentedJSONFieldNames() throws {
         let value = SectionInsight(sectionID: "file-0-section-1", sourceTitle: "第一夜", sectionType: "独立篇章", summary: "夜间故事。", evidence: "第一夜")
         let object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(value)) as? [String: String])

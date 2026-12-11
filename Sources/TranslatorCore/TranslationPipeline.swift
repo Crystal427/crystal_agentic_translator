@@ -280,7 +280,12 @@ public struct TranslationPipeline: Sendable {
                                                    job: &job, settings: settings, onEvent: onEvent)
         }
         var finalGuide = plan
-        if finalGuide.sourceLanguage.isEmpty || finalGuide.sourceLanguage == "auto" { finalGuide.sourceLanguage = detectLanguage(allText) }
+        let configuredLanguage = settings.sourceLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !configuredLanguage.isEmpty && configuredLanguage != "auto" {
+            finalGuide.sourceLanguage = configuredLanguage
+        } else if finalGuide.sourceLanguage.isEmpty || finalGuide.sourceLanguage == "auto" {
+            finalGuide.sourceLanguage = detectLanguage(allText)
+        }
         if finalGuide.genre.isEmpty { finalGuide.genre = settings.genre }
         if finalGuide.titleZh.isEmpty { finalGuide.titleZh = job.name }
         job.guide = finalGuide
@@ -1456,10 +1461,24 @@ public struct TranslationPipeline: Sendable {
     }
 
     private func detectLanguage(_ text: String) -> String {
-        let scalars = text.unicodeScalars
-        if scalars.contains(where: { (0x3040...0x30FF).contains(Int($0.value)) }) { return "日语" }
-        if scalars.contains(where: { (0xAC00...0xD7AF).contains(Int($0.value)) }) { return "韩语" }
-        if scalars.filter({ CharacterSet.letters.contains($0) }).count > scalars.count / 2 { return "英语" }
+        var kana = 0
+        var hangul = 0
+        var latin = 0
+        var letters = 0
+        for scalar in text.unicodeScalars {
+            let value = Int(scalar.value)
+            if (0x3040...0x30FF).contains(value) { kana += 1 }
+            else if (0xAC00...0xD7AF).contains(value) { hangul += 1 }
+            else if (0x0041...0x005A).contains(value) || (0x0061...0x007A).contains(value) { latin += 1 }
+            if CharacterSet.letters.contains(scalar) { letters += 1 }
+        }
+        let nonLatin = max(kana, hangul)
+        if nonLatin > 0 && (latin == 0 || nonLatin * 10 >= latin) {
+            return kana >= hangul ? "日语" : "韩语"
+        }
+        if letters > 0 && latin * 2 >= letters { return "英语" }
+        if kana > 0 { return "日语" }
+        if hangul > 0 { return "韩语" }
         return "未知语言"
     }
 
