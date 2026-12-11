@@ -76,36 +76,28 @@ public extension AppSettings {
 
 public enum PromptBuilder {
     public static func planner(text: String, windowIndex: Int, windowCount: Int? = nil, existing: TranslationGuide?, settings: AppSettings, fileName: String = "", sections: [DocumentSection] = [], independent: Bool = false) -> ChatPrompt {
-        let explicitSections = sections.filter(\.isExplicit)
         let existingText: String
         if let existing {
-            let characterNames = existing.characters.flatMap { character in
-                ["\(character.source)→\(character.target)"] + character.aliases.map { "\($0.source)→\($0.target)" }
-            }
-            let names = (characterNames + existing.terms.map { "\($0.source)→\($0.target)" }).joined(separator: "、")
             existingText = """
 
-            【已有大纲】（根据前面的窗口写成，已有译名已经锁定，不得更改）\(json(existing))
-            已锁定专名：\(names)
-            更新 title_zh、genre、synopsis、style 和 rules；characters、terms 与 sections 只返回当前窗口中有新证据的条目。不得更改已锁定的译名。
+            【已有大纲】（已有译名已锁定，不得更改）\(compactGuideJSON(existing))
+            更新 title_zh、style 和 rules；characters 和 terms 只返回本窗口新出现或有新别名的条目，不得更改已锁定译名。
             """
         } else {
             existingText = ""
         }
         let user = """
-        【任务】\(independent ? "通读原文，只为当前窗口提取剧情、人物别名、称呼变化、伏笔和专名证据，供后续按原文顺序合并。专名译法暂定。" : "通读原文，为作品制定具体、可执行的翻译指导大纲。")
+        【任务】\(independent ? "通读当前原文窗口，只提取精简大纲与专名证据供后续合并。专名译法暂定。" : "通读原文，为作品制定精简、可执行的翻译大纲。")
         目标语言：\(settings.targetLanguage)
         额外要求：\(settings.extraInstructions)
         \(existingText)
         【来源文件】\(fileName.isEmpty ? "未命名" : fileName)
         【连续原文窗口】\(windowCount.map { "\(windowIndex)/\($0)" } ?? "第 \(windowIndex) 个")
-        【原文中明确识别的小节】
-        \(explicitSections.isEmpty ? "无显式小节标记；不要虚构标题。" : explicitSections.map { "\($0.id)｜标题：\($0.title.isEmpty ? "（无标题）" : $0.title)｜标记：\($0.marker)" }.joined(separator: "\n"))
         【通读原文 · 原文节选】
         <<<
         \(text)
         >>>
-        输出 title_zh、source_language、genre、synopsis（300字内）、style（narration/tone/diction/dialogue/punctuation）、characters（所有有名字的出场人物，含 source/target/gender/role/voice/aliases；gender 只能是男、女、未知；全名和每个别称都要列出并保持译名一致）、terms（地名、组织、物品、技能招式、特殊称谓等专名，含 source/target/category/note；category 只能是人名、地名、组织、物品、术语、称谓、其他，不收录普通词汇）、rules（3至8条具体可执行的翻译守则）、sections（只描述本窗口出现且有证据的小节，含 section_id、source_title、section_type、summary、evidence；判断多个小节是否各自构成独立故事/篇章时必须依据明确标题或原文证据，不确定时说明不确定；evidence 必须逐字引用当前窗口）。角色译名和其他专名先到先得。source 必须逐字照抄原文（含大小写），不得收录当前窗口原文中不存在的专名或 section_id。
+        只输出必要字段：title_zh（中文书名）、style（tone 整体叙述与文风基调、dialogue 对话与标点风格，各一句简述）、characters（有名字的出场人物，含 source/target/gender/voice/aliases；gender 只能是男、女、未知；voice 简写口吻；全名与别称保持译名一致）、terms（地名、组织、物品、技能、特殊称谓等专名，仅含 source/target，不收普通词汇）、rules（1至5条简短可执行的翻译守则）。专名先到先得，source 必须逐字照抄当前窗口原文。
         """
         return ChatPrompt(system: settings.systemPrompt(for: .planner), user: user)
     }
@@ -113,13 +105,13 @@ public enum PromptBuilder {
     static func plannerMerge(previous: TranslationGuide?, drafts: [(index: Int, fileName: String, guide: TranslationGuide)],
                              conflictEvidence: [String] = [], includeDetails: Bool, settings: AppSettings) -> ChatPrompt {
         func outline(_ guide: TranslationGuide) -> String {
-            if includeDetails { return json(guide) }
-            return "\(guide.titleZh)｜\(guide.sourceLanguage)｜\(guide.genre)｜\(guide.synopsis.prefix(300))"
+            if includeDetails { return compactGuideJSON(guide) }
+            return "\(guide.titleZh)｜文风：\(guide.style.tone)｜对话：\(guide.style.dialogue)"
         }
         let readings = drafts.map { "窗口 \($0.index + 1) · \($0.fileName)\n\(outline($0.guide))" }.joined(separator: "\n")
         let evidence = conflictEvidence.isEmpty ? "" : "\n【译名冲突处的原文】\n" + conflictEvidence.joined(separator: "\n")
         let user = """
-        【任务】按原文顺序合并大纲。根据初读证据修订已有的大纲，保持剧情因果、人物称呼变化和跨窗口伏笔，证据不足时保留不确定性。
+        【任务】按原文顺序合并大纲，统一文风、守则与同一人物的别名，沿用先出现的固定译名。
         目标语言：\(settings.targetLanguage)
         额外要求：\(settings.extraInstructions)
         【此前合并的大纲】
@@ -127,8 +119,7 @@ public enum PromptBuilder {
         【依原文顺序排列的初读记录】
         \(readings)
         \(evidence)
-        输出 title_zh、source_language、genre、synopsis（300字内）、style（narration/tone/diction/dialogue/punctuation）、rules（3至8条）。
-        仅在初读证据明确支持同一人物的不同称呼时，在 characters 中返回该人物已有的 source 和相应 aliases。沿用先出现的固定译名，不编造证据。terms 和 sections 输出空数组，由程序保留初读记录。
+        只输出 title_zh、style（tone/dialogue）、rules（1至5条）和 characters（仅当证据明确支持同一人物的不同称呼时返回 source/target/aliases，否则空数组）。沿用先出现的固定译名，不编造证据。
         """
         return ChatPrompt(system: settings.systemPrompt(for: .planner), user: user)
     }
@@ -171,7 +162,9 @@ public enum PromptBuilder {
             ([person.source] + person.aliases.map(\.source)).contains { occurrenceCount($0, in: chunk.source) > 0 }
         }.prefix(8)
         let terms = related.prefix(80).map { "\($0.source)→\($0.target)" }.joined(separator: "、")
-        let voices = people.map { "\($0.source)→\($0.target)（\($0.gender)）——\($0.role)；\($0.voice)" }.joined(separator: "\n")
+        let voices = people.map { formatVoice($0, separator: "——") }.joined(separator: "\n")
+        let toneLine = [style.tone, style.narration, style.diction].filter { !$0.isEmpty }.joined(separator: "；")
+        let dialogueLine = [style.dialogue, style.punctuation].filter { !$0.isEmpty }.joined(separator: "；")
         let rules = guide.rules.map { "【注意】\($0)" }.joined(separator: "\n")
         let notes = chunk.translationNotes.map { "【注意】\($0)" }.joined(separator: "\n")
         let revisions = revisionInstructions.map { "【注意】修订要求：\($0)" }.joined(separator: "\n")
@@ -207,10 +200,9 @@ public enum PromptBuilder {
         1. 【硬性要求】专名/术语对照: \(terms.isEmpty ? "无" : terms)
         2. 【硬性要求】\(layout)
         3. 【硬性要求】只翻译【源文】中的内容，不得翻译或输出背景资料、上文、下文中的内容
-        4. 【注意】文风：\(style.tone)；\(style.narration)；\(style.diction)
-        5. 【注意】对话：\(style.dialogue)
-        6. 【注意】标点：\(style.punctuation)
-        7. 【注意】人物口吻：\(voices)
+        4. 【注意】文风：\(toneLine)
+        5. 【注意】对话：\(dialogueLine)
+        6. 【注意】人物口吻：\(voices)
         \(rules)
         \(notes)
         【注意】\(settings.extraInstructions)
@@ -235,7 +227,11 @@ public enum PromptBuilder {
         let people = guide.characters.filter { character in
             ([character.source] + character.aliases.map(\.source)).contains { occurrenceCount($0, in: chunk.source) > 0 }
         }.prefix(8)
-        let voices = people.map { "\($0.source)→\($0.target)（\($0.gender)）：\($0.role)；\($0.voice)" }.joined(separator: "\n")
+        let voices = people.map { formatVoice($0, separator: "：") }.joined(separator: "\n")
+        let styleParts = [
+            ("叙述", style.narration), ("基调", style.tone), ("用词", style.diction),
+            ("对话", style.dialogue), ("标点", style.punctuation)
+        ].filter { !$0.1.isEmpty }.map { "\($0.0)：\($0.1)" }.joined(separator: "；")
         let checks = qualityFindings.map { "- \($0.message)" }.joined(separator: "\n")
         let comparison: String
         if let sentencePairs {
@@ -262,7 +258,7 @@ public enum PromptBuilder {
         }
         let user = """
         【任务】审校第 \(chunk.index + 1) 个片段：逐段比对原文，并按评分表评分。目标语言：\(settings.targetLanguage)。不能因为译文流畅就掩盖误译、漏译或越界。
-        【文风规范】叙述：\(style.narration)；基调：\(style.tone)；用词：\(style.diction)；对话：\(style.dialogue)；标点：\(style.punctuation)
+        【文风规范】\(styleParts)
         守则：\(guide.rules.joined(separator: "；"))
         【出场人物口吻】\(voices.isEmpty ? "无" : "\n\(voices)")
         【本片段相关专名】\(related)
@@ -313,5 +309,39 @@ public enum PromptBuilder {
     private static func json<T: Encodable>(_ value: T) -> String {
         guard let data = try? JSONEncoder().encode(value), let string = String(data: data, encoding: .utf8) else { return "{}" }
         return string
+    }
+
+    private static func formatVoice(_ character: CharacterEntry, separator: String) -> String {
+        let detail = [character.role, character.voice].filter { !$0.isEmpty }.joined(separator: "；")
+        let header = "\(character.source)→\(character.target)（\(character.gender)）"
+        return detail.isEmpty ? header : "\(header)\(separator)\(detail)"
+    }
+
+    private static func compactGuideJSON(_ guide: TranslationGuide) -> String {
+        struct CompactAlias: Encodable { let source: String; let target: String }
+        struct CompactCharacter: Encodable {
+            let source: String; let target: String; let gender: String; let voice: String; let aliases: [CompactAlias]
+        }
+        struct CompactTerm: Encodable { let source: String; let target: String }
+        struct CompactStyle: Encodable { let tone: String; let dialogue: String }
+        struct CompactGuide: Encodable {
+            let title_zh: String; let style: CompactStyle; let characters: [CompactCharacter]; let terms: [CompactTerm]; let rules: [String]
+        }
+        let tone = [guide.style.tone, guide.style.narration, guide.style.diction].filter { !$0.isEmpty }.joined(separator: "；")
+        let dialogue = [guide.style.dialogue, guide.style.punctuation].filter { !$0.isEmpty }.joined(separator: "；")
+        let payload = CompactGuide(
+            title_zh: guide.titleZh,
+            style: CompactStyle(tone: tone, dialogue: dialogue),
+            characters: guide.characters.map { character in
+                let voice = [character.role, character.voice].filter { !$0.isEmpty }.joined(separator: "；")
+                return CompactCharacter(
+                    source: character.source, target: character.target, gender: character.gender, voice: voice,
+                    aliases: character.aliases.map { CompactAlias(source: $0.source, target: $0.target) }
+                )
+            },
+            terms: guide.terms.map { CompactTerm(source: $0.source, target: $0.target) },
+            rules: guide.rules
+        )
+        return json(payload)
     }
 }

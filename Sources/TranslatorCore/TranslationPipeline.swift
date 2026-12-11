@@ -483,7 +483,7 @@ public struct TranslationPipeline: Sendable {
                 temperature: settings.controllerTemperature, maxTokens: reservation,
                 contextLength: settings.controllerContext, reasoningEffort: settings.controllerReasoning,
                 plannerReasoning: settings.effectivePlannerMergeReasoning, thinkingTokenBudget: settings.plannerMergeThinkingTokens,
-                schema: Schemas.guide, jobID: jobID,
+                schema: Schemas.guideMerge, jobID: jobID,
                 role: "主控", validate: Self.plannerValidationError, onEvent: onEvent
             )
             var merged = previous ?? TranslationGuide()
@@ -497,10 +497,10 @@ public struct TranslationPipeline: Sendable {
                 state.completedWindows.append(plannerEvidence(window))
             }
             let synthesis = result.value
-            merged.titleZh = previous?.titleZh ?? synthesis.titleZh
-            merged.sourceLanguage = synthesis.sourceLanguage
-            merged.genre = synthesis.genre
-            merged.synopsis = String(synthesis.synopsis.prefix(300))
+            merged.titleZh = firstNonempty(previous?.titleZh ?? "", synthesis.titleZh)
+            if !synthesis.sourceLanguage.isEmpty { merged.sourceLanguage = synthesis.sourceLanguage }
+            if !synthesis.genre.isEmpty { merged.genre = synthesis.genre }
+            if !synthesis.synopsis.isEmpty { merged.synopsis = String(synthesis.synopsis.prefix(300)) }
             if selected.includesGuidance {
                 merged.style = synthesis.style
                 merged.rules = synthesis.rules
@@ -1268,19 +1268,13 @@ public struct TranslationPipeline: Sendable {
     private static func plannerValidationError(_ guide: TranslationGuide) -> String? {
         let requiredFields: [(String, String)] = [
             ("title_zh", guide.titleZh),
-            ("source_language", guide.sourceLanguage),
-            ("genre", guide.genre),
-            ("synopsis", guide.synopsis),
-            ("style.narration", guide.style.narration),
             ("style.tone", guide.style.tone),
-            ("style.diction", guide.style.diction),
-            ("style.dialogue", guide.style.dialogue),
-            ("style.punctuation", guide.style.punctuation)
+            ("style.dialogue", guide.style.dialogue)
         ]
         let missing = requiredFields.filter { $0.1.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.map(\.0)
         if !missing.isEmpty { return "以下必填字段必须有实质内容：\(missing.joined(separator: ", "))。" }
         let ruleCount = guide.rules.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
-        guard (3...8).contains(ruleCount) else { return "rules 必须包含 3 至 8 条非空翻译守则。" }
+        guard (1...5).contains(ruleCount) else { return "rules 必须包含 1 至 5 条非空翻译守则。" }
         return nil
     }
 
@@ -1483,16 +1477,36 @@ private enum Schemas {
         "schema": [
             "type": "object",
             "properties": [
-                "title_zh": string, "source_language": string, "genre": string, "synopsis": ["type": "string", "maxLength": 300],
-                "style": ["type": "object", "properties": ["narration": string, "tone": string, "diction": string, "dialogue": string, "punctuation": string], "required": ["narration", "tone", "diction", "dialogue", "punctuation"], "additionalProperties": false],
-                "characters": ["type": "array", "items": ["type": "object", "properties": ["source": string, "target": string, "gender": ["type": "string", "enum": ["男", "女", "未知"]], "role": string, "voice": string, "aliases": ["type": "array", "items": ["type": "object", "properties": ["source": string, "target": string], "required": ["source", "target"], "additionalProperties": false]]], "required": ["source", "target", "gender", "role", "voice", "aliases"], "additionalProperties": false]],
-                "terms": termArray,
-                "rules": ["type": "array", "items": string, "minItems": 3, "maxItems": 8],
-                "sections": ["type": "array", "items": ["type": "object", "properties": [
-                    "section_id": string, "source_title": string, "section_type": string, "summary": string, "evidence": string
-                ], "required": ["section_id", "source_title", "section_type", "summary", "evidence"], "additionalProperties": false]]
+                "title_zh": string,
+                "style": compactStyle,
+                "characters": ["type": "array", "items": ["type": "object", "properties": [
+                    "source": string, "target": string,
+                    "gender": ["type": "string", "enum": ["男", "女", "未知"]],
+                    "voice": string,
+                    "aliases": aliasArray
+                ], "required": ["source", "target", "gender", "voice", "aliases"], "additionalProperties": false]],
+                "terms": ["type": "array", "items": ["type": "object", "properties": ["source": string, "target": string], "required": ["source", "target"], "additionalProperties": false]],
+                "rules": ["type": "array", "items": string, "minItems": 1, "maxItems": 5]
             ],
-            "required": ["title_zh", "source_language", "genre", "synopsis", "style", "characters", "terms", "rules", "sections"],
+            "required": ["title_zh", "style", "characters", "terms", "rules"],
+            "additionalProperties": false
+        ]
+    ]
+
+    static let guideMerge: [String: Any] = [
+        "name": "translation_guide_merge",
+        "strict": true,
+        "schema": [
+            "type": "object",
+            "properties": [
+                "title_zh": string,
+                "style": compactStyle,
+                "characters": ["type": "array", "items": ["type": "object", "properties": [
+                    "source": string, "target": string, "aliases": aliasArray
+                ], "required": ["source", "target", "aliases"], "additionalProperties": false]],
+                "rules": ["type": "array", "items": string, "minItems": 1, "maxItems": 5]
+            ],
+            "required": ["title_zh", "style", "characters", "rules"],
             "additionalProperties": false
         ]
     ]
@@ -1520,5 +1534,15 @@ private enum Schemas {
 
     private static let string: [String: Any] = ["type": "string"]
     private static let integer: [String: Any] = ["type": "integer", "minimum": 0, "maximum": 10]
+    private static let compactStyle: [String: Any] = [
+        "type": "object",
+        "properties": ["tone": string, "dialogue": string],
+        "required": ["tone", "dialogue"],
+        "additionalProperties": false
+    ]
+    private static let aliasArray: [String: Any] = [
+        "type": "array",
+        "items": ["type": "object", "properties": ["source": string, "target": string], "required": ["source", "target"], "additionalProperties": false]
+    ]
     private static let termArray: [String: Any] = ["type": "array", "items": ["type": "object", "properties": ["source": string, "target": string, "category": ["type": "string", "enum": ["人名", "地名", "组织", "物品", "术语", "称谓", "其他"]], "note": string], "required": ["source", "target", "category", "note"], "additionalProperties": false]]
 }

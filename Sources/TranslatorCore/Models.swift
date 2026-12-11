@@ -404,6 +404,15 @@ public struct TranslationStyle: Codable, Equatable, Sendable {
         self.dialogue = dialogue
         self.punctuation = punctuation
     }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        narration = try container.decodeIfPresent(String.self, forKey: .narration) ?? ""
+        tone = try container.decodeIfPresent(String.self, forKey: .tone) ?? ""
+        diction = try container.decodeIfPresent(String.self, forKey: .diction) ?? ""
+        dialogue = try container.decodeIfPresent(String.self, forKey: .dialogue) ?? ""
+        punctuation = try container.decodeIfPresent(String.self, forKey: .punctuation) ?? ""
+    }
 }
 
 public struct TranslationGuide: Codable, Equatable, Sendable {

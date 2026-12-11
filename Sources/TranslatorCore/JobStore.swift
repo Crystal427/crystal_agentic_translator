@@ -156,10 +156,20 @@ public actor JobStore {
     }
 
     private func guideMarkdown(_ guide: TranslationGuide) -> String {
-        var lines = ["# \(guide.titleZh)", "", "\(guide.genre)", "", "## 梗概", guide.synopsis, "", "## 文风"]
-        lines += ["- 叙述：\(guide.style.narration)", "- 基调：\(guide.style.tone)", "- 用词：\(guide.style.diction)", "- 对话：\(guide.style.dialogue)", "- 标点：\(guide.style.punctuation)", "", "## 人物"]
-        lines += guide.characters.map { "- \($0.source) → \($0.target)：\($0.role)；\($0.voice)" }
-        lines += ["", "## 专名"] + guide.terms.map { "- \($0.source) → \($0.target)（\($0.category)）" }
+        var lines = ["# \(guide.titleZh)"]
+        if !guide.genre.isEmpty { lines += ["", guide.genre] }
+        if !guide.synopsis.isEmpty { lines += ["", "## 梗概", guide.synopsis] }
+        lines += ["", "## 文风"]
+        lines += [
+            ("基调", guide.style.tone), ("叙述", guide.style.narration), ("用词", guide.style.diction),
+            ("对话", guide.style.dialogue), ("标点", guide.style.punctuation)
+        ].filter { !$0.1.isEmpty }.map { "- \($0.0)：\($0.1)" }
+        lines += ["", "## 人物"]
+        lines += guide.characters.map { character in
+            let detail = [character.role, character.voice].filter { !$0.isEmpty }.joined(separator: "；")
+            return detail.isEmpty ? "- \(character.source) → \(character.target)" : "- \(character.source) → \(character.target)：\(detail)"
+        }
+        lines += ["", "## 专名"] + guide.terms.map { "- \($0.source) → \($0.target)" }
         lines += ["", "## 翻译守则"] + guide.rules.enumerated().map { "\($0.offset + 1). \($0.element)" }
         return lines.joined(separator: "\n") + "\n"
     }

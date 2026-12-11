@@ -1147,7 +1147,9 @@ private struct GuideEditorView: View {
                         TextField("中文标题", text: $guide.titleZh)
                         TextField("原文语言", text: $guide.sourceLanguage)
                         TextField("体裁", text: $guide.genre)
-                        TextField("梗概", text: $guide.synopsis, axis: .vertical).lineLimit(3...7)
+                        if !guide.synopsis.isEmpty {
+                            TextField("梗概", text: $guide.synopsis, axis: .vertical).lineLimit(3...7)
+                        }
                     }
                     Section("原文小节结构（\(job.sections?.filter(\.isExplicit).count ?? 0)）") {
                         let explicitSections = (job.sections ?? []).filter(\.isExplicit)
@@ -1163,27 +1165,25 @@ private struct GuideEditorView: View {
                             }
                         }
                     }
-                    Section("主控小节分析（\(guide.sections.count)）") {
-                        if guide.sections.isEmpty {
-                            Text("完成大纲阅读后，主控会依据原文证据说明小节关系。")
-                                .foregroundStyle(.secondary)
-                        }
-                        ForEach(guide.sections) { section in
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text(section.sourceTitle).font(.headline)
-                                Text(section.sectionType).font(.caption).foregroundStyle(.secondary)
-                                Text(section.summary)
-                                Text("原文证据：\(section.evidence)").font(.caption).foregroundStyle(.tertiary)
+                    if !guide.sections.isEmpty {
+                        Section("主控小节分析（\(guide.sections.count)）") {
+                            ForEach(guide.sections) { section in
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(section.sourceTitle).font(.headline)
+                                    Text(section.sectionType).font(.caption).foregroundStyle(.secondary)
+                                    Text(section.summary)
+                                    Text("原文证据：\(section.evidence)").font(.caption).foregroundStyle(.tertiary)
+                                }
+                                .padding(.vertical, 4)
                             }
-                            .padding(.vertical, 4)
                         }
                     }
                     Section("文风") {
-                        styleField("叙述", text: $guide.style.narration)
-                        styleField("基调", text: $guide.style.tone)
-                        styleField("用词", text: $guide.style.diction)
-                        styleField("对话", text: $guide.style.dialogue)
-                        styleField("标点", text: $guide.style.punctuation)
+                        styleField("文风与基调", text: $guide.style.tone)
+                        styleField("对话风格", text: $guide.style.dialogue)
+                        if !guide.style.narration.isEmpty { styleField("叙述", text: $guide.style.narration) }
+                        if !guide.style.diction.isEmpty { styleField("用词", text: $guide.style.diction) }
+                        if !guide.style.punctuation.isEmpty { styleField("标点", text: $guide.style.punctuation) }
                     }
                     Section("翻译守则") {
                         ForEach(guide.rules.indices, id: \.self) { index in
@@ -1198,7 +1198,7 @@ private struct GuideEditorView: View {
                                     TextField("原名", text: $person.source)
                                     TextField("译名", text: $person.target)
                                     Picker("性别", selection: $person.gender) { ForEach(["男", "女", "未知"], id: \.self) { Text($0).tag($0) } }.frame(width: 90)
-                                    TextField("身份/关系", text: $person.role)
+                                    if !person.role.isEmpty { TextField("身份/关系", text: $person.role) }
                                     TextField("口吻", text: $person.voice)
                                     Button(role: .destructive) { guide.characters.removeAll { $0.id == person.id } } label: { Image(systemName: "trash") }.buttonStyle(.borderless)
                                 }

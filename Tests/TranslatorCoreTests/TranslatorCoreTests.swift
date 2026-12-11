@@ -311,7 +311,8 @@ final class QualityAndPromptTests: XCTestCase {
         let planner = PromptBuilder.planner(text: chunk.source, windowIndex: 1, windowCount: 1, existing: nil, settings: AppSettings())
         let reviewer = PromptBuilder.reviewer(chunk: chunk, translation: "爱丽丝说。", guide: guide, settings: AppSettings(), qualityFindings: [])
         XCTAssertTrue(planner.user.contains("gender 只能是男、女、未知"))
-        XCTAssertTrue(planner.user.contains("category 只能是人名、地名、组织、物品、术语、称谓、其他"))
+        XCTAssertTrue(planner.user.contains("仅含 source/target"))
+        XCTAssertFalse(planner.user.contains("section_id"))
         XCTAssertTrue(reviewer.user.contains("accuracy忠实度"))
         XCTAssertTrue(reviewer.user.contains("source 逐字引用问题原文"))
         XCTAssertTrue(reviewer.user.contains("revise"))
@@ -1312,7 +1313,8 @@ final class PersistenceAndPipelineTests: XCTestCase {
         let later = try XCTUnwrap(firstMerge.range(of: "窗口 2 · second.txt"))
         XCTAssertLessThan(earlier.lowerBound, later.lowerBound)
         XCTAssertTrue(firstMerge.contains("星灯が消えた。"))
-        XCTAssertTrue(prompts[4].contains("一段测试故事。"))
+        XCTAssertTrue(prompts[4].contains("测试作品"))
+        XCTAssertTrue(prompts[4].contains("星灯"))
         XCTAssertEqual(requests.compactMap { $0["reasoning_effort"] as? String }, ["low", "low", "high", "low", "high"])
         XCTAssertEqual(requests.compactMap { $0["thinking_token_budget"] as? Int }, [4_000, 4_000, 18_000, 4_000, 18_000])
         XCTAssertTrue(requests.allSatisfy { $0["max_tokens"] == nil && $0["max_completion_tokens"] == nil })
@@ -1387,7 +1389,7 @@ final class PersistenceAndPipelineTests: XCTestCase {
             var guide = plannerTestGuide()
             guide.style.dialogue = "保留敬称"
             guide.rules[0] = "保留信件格式"
-            guide.terms = [.init(source: "星灯", target: "星灯", note: String(repeating: "背景", count: 5_000))]
+            guide.terms = [.init(source: "星灯", target: "星灯" + String(repeating: "域", count: 4_500))]
             return plannerTestJSON(guide)
         }
         let settings = AppSettings(provider: .vllm, controllerContext: 8_192, concurrentRequests: 2, pauseAfterOverview: true)
@@ -1883,7 +1885,7 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         let settings = AppSettings(controllerModel: "controller", controllerContext: 8_192, maxChunkCharacters: 120_000, contextCharacters: 0)
         let names = (0..<240).map { String(format: "T%03d", $0) }
         let source = names.joined(separator: " ") + "\n" + String(repeating: "主人公继续前进。", count: 15_000)
-        let terms = names.map { GlossaryEntry(source: $0, target: "译\($0)", note: String(repeating: "证据说明", count: 35)) }
+        let terms = names.map { GlossaryEntry(source: $0, target: "译\($0)" + String(repeating: "名", count: 40)) }
         let guide = TranslationGuide(
             titleZh: "保留所有事实",
             sourceLanguage: "日语",
@@ -2039,6 +2041,72 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         order.append([url("3.txt")]) { _ in oldest }
         XCTAssertNil(order.sort)
         XCTAssertEqual(order.chapters.map { $0.url.lastPathComponent }, ["2.txt", "1.txt", "10.txt", "3.txt"])
+    }
+
+    func testPlannerUsesMinimalStructuredSchemaAndCleanDownstreamPrompts() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let minimalGuideJSON = #"{"title_zh":"星夜物语","style":{"tone":"第一人称轻小说，口语自然","dialogue":"保留日文轻小说对话引号"},"characters":[{"source":"結城遥","target":"结城遥","gender":"女","voice":"语气温和偏敬语","aliases":[{"source":"遥","target":"遥"}]}],"terms":[{"source":"星灯会","target":"星灯会"}],"rules":["专名与称呼保持前后一致"]}"#
+        let minimalMergeJSON = #"{"title_zh":"星夜物语","style":{"tone":"第一人称轻小说，口语自然","dialogue":"保留日文轻小说对话引号"},"characters":[],"rules":["专名与称呼保持前后一致"]}"#
+        let transport = MockLMStudioTransport { user in
+            if user.contains("通读当前原文窗口") { return minimalGuideJSON }
+            if user.contains("按原文顺序合并大纲") { return minimalMergeJSON }
+            return nil
+        }
+        let settings = AppSettings(provider: .vllm, controllerModel: "controller", translatorModel: "translator",
+                                   concurrentRequests: 2, pauseAfterOverview: false)
+        let pipeline = TranslationPipeline(store: store, client: LMStudioClient(baseURL: settings.baseURL, provider: .vllm, transport: transport))
+        let sources = [
+            SourceDocument(name: "ch1.txt", text: "結城遥は星灯会へ向かった。"),
+            SourceDocument(name: "ch2.txt", text: "遥は静かにうなずいた。")
+        ]
+        let job = try await pipeline.createJob(name: "Minimal", sources: sources, series: true, settings: settings)
+        let finished = try await pipeline.run(jobID: job.id, settings: settings)
+        let guide = try XCTUnwrap(finished.guide)
+        XCTAssertEqual(finished.status, .completed)
+        XCTAssertEqual(guide.titleZh, "星夜物语")
+        XCTAssertEqual(guide.sourceLanguage, "日语")
+        XCTAssertEqual(guide.genre, settings.genre)
+        XCTAssertTrue(guide.synopsis.isEmpty)
+        XCTAssertTrue(guide.sections.isEmpty)
+        XCTAssertEqual(guide.rules, ["专名与称呼保持前后一致"])
+
+        let requestBodies = transport.recordedRequests.compactMap { request in
+            try? JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any]
+        }
+        let readSchema = try XCTUnwrap(requestBodies.compactMap { body -> [String: Any]? in
+            guard let format = body["response_format"] as? [String: Any],
+                  let jsonSchema = format["json_schema"] as? [String: Any],
+                  jsonSchema["name"] as? String == "translation_guide" else { return nil }
+            return jsonSchema["schema"] as? [String: Any]
+        }.first)
+        XCTAssertEqual(Set(readSchema["required"] as? [String] ?? []), ["title_zh", "style", "characters", "terms", "rules"])
+        let readProps = try XCTUnwrap(readSchema["properties"] as? [String: Any])
+        for removed in ["sections", "synopsis", "source_language", "genre"] {
+            XCTAssertNil(readProps[removed])
+        }
+        let styleSchema = try XCTUnwrap(readProps["style"] as? [String: Any])
+        XCTAssertEqual(Set(styleSchema["required"] as? [String] ?? []), ["tone", "dialogue"])
+        let termItems = try XCTUnwrap((readProps["terms"] as? [String: Any])?["items"] as? [String: Any])
+        XCTAssertEqual(Set(termItems["required"] as? [String] ?? []), ["source", "target"])
+
+        let mergeSchema = try XCTUnwrap(requestBodies.compactMap { body -> [String: Any]? in
+            guard let format = body["response_format"] as? [String: Any],
+                  let jsonSchema = format["json_schema"] as? [String: Any],
+                  jsonSchema["name"] as? String == "translation_guide_merge" else { return nil }
+            return jsonSchema["schema"] as? [String: Any]
+        }.first)
+        XCTAssertEqual(Set(mergeSchema["required"] as? [String] ?? []), ["title_zh", "style", "characters", "rules"])
+
+        let translatorPrompt = PromptBuilder.translator(chunk: finished.chunks[0], previousTranslation: "", guide: guide, settings: settings, revisionInstructions: [])
+        XCTAssertFalse(translatorPrompt.user.contains("；；"))
+        XCTAssertFalse(translatorPrompt.user.contains("——；"))
+        XCTAssertTrue(translatorPrompt.user.contains("结城遥（女）——语气温和偏敬语"))
+
+        let reviewerPrompt = PromptBuilder.reviewer(chunk: finished.chunks[0], translation: "结城遥前往星灯会。", guide: guide, settings: settings, qualityFindings: [])
+        XCTAssertFalse(reviewerPrompt.user.contains("叙述：；"))
+        XCTAssertFalse(reviewerPrompt.user.contains("：；"))
     }
 
     func testSectionInsightUsesDocumentedJSONFieldNames() throws {
