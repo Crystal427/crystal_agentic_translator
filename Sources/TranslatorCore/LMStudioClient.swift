@@ -43,6 +43,11 @@ public struct URLSessionTransport: LMStudioTransport {
                     let (bytes, response) = try await Self.session.bytes(for: request)
                     let code = (response as? HTTPURLResponse)?.statusCode ?? 0
                     guard (200..<300).contains(code) else {
+                        if code == 400 {
+                            var body = Data()
+                            for try await byte in bytes.prefix(8_192) { body.append(byte) }
+                            if Self.isContextLengthError(body) { throw LMStudioError.providerContextExceeded }
+                        }
                         throw LMStudioError.http(status: code, message: "Model provider returned HTTP \(code).")
                     }
                     var lineBytes: [UInt8] = []
@@ -92,6 +97,15 @@ public struct URLSessionTransport: LMStudioTransport {
             continuation.onTermination = { @Sendable _ in task.cancel() }
         }
     }
+
+    private static func isContextLengthError(_ body: Data) -> Bool {
+        guard let envelope = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] else { return false }
+        let error = envelope["error"] as? [String: Any] ?? envelope
+        if error["code"] as? String == "context_length_exceeded" { return true }
+        let message = (error["message"] as? String)?.lowercased() ?? ""
+        return message.contains("maximum context length")
+            || (message.contains("prompt") && message.contains("maximum model length"))
+    }
 }
 
 public enum LMStudioError: Error, LocalizedError, Sendable {
@@ -101,6 +115,7 @@ public enum LMStudioError: Error, LocalizedError, Sendable {
     case emptyCompletion(provider: String, model: String, finishReason: String?, promptEstimate: Int, contextLength: Int, maxTokens: Int?, promptTokens: Int, completionTokens: Int, reasoningCharacters: Int)
     case providerStreamError(String)
     case insufficientContext(required: Int, available: Int)
+    case providerContextExceeded
     case invalidResponse
 
     public var errorDescription: String? {
@@ -113,6 +128,7 @@ public enum LMStudioError: Error, LocalizedError, Sendable {
             return "\(provider) model \(model) returned no text (finish_reason=\(finishReason ?? "unknown"), prompt_estimate=\(promptEstimate), \(budget), prompt_tokens=\(promptTokens), completion_tokens=\(completionTokens), reasoning_characters=\(reasoningCharacters))."
         case .providerStreamError(let message): return "Model provider stream error: \(message)"
         case .insufficientContext(let required, let available): return "The prompt requires about \(required) tokens, but the context budget is \(available). Reduce the chunk size or increase the context length."
+        case .providerContextExceeded: return "The model provider rejected the prompt because it exceeded the model context."
         case .invalidResponse: return "The model provider returned an unreadable response."
         }
     }

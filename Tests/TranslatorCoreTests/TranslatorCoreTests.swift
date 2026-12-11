@@ -2465,6 +2465,22 @@ final class URLSessionTransportIntegrationTests: XCTestCase {
         XCTAssertEqual(response.completionTokens, 43)
     }
 
+    func testVLLMReportsProviderContextErrorWithoutExposingBody() async throws {
+        let json = #"{"error":{"message":"This model's maximum context length is 8192 tokens. 你 private text.","type":"BadRequestError","code":400}}"#
+        let server = try LocalSSEHTTPServer(body: Data(json.utf8), statusLine: "400 Bad Request")
+        let port = try server.start()
+        defer { server.stop() }
+        let client = LMStudioClient(baseURL: "http://127.0.0.1:\(port)", provider: .vllm, transport: URLSessionTransport())
+        do {
+            _ = try await client.chat(model: "translator", prompt: .init(system: "Translate.", user: "Source."),
+                temperature: 0, maxTokens: 64, contextLength: 32_768)
+            XCTFail("Expected the provider to reject the prompt")
+        } catch let error as LMStudioError {
+            guard case .providerContextExceeded = error else { return XCTFail("Expected a context error") }
+            XCTAssertFalse(error.localizedDescription.contains("private text"))
+        }
+    }
+
     func testProviderErrorObjectInSSEIsSurfacedWithoutRawRequestOrCredential() async throws {
         let payload: [String: Any] = ["marker": "你", "error": ["message": "Rejected secret request fixture-client-token", "type": "invalid_request_error", "code": 401]]
         let json = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
@@ -2704,6 +2720,28 @@ final class DirectBatchTranslationTests: XCTestCase {
         XCTAssertNil(checkpoint)
     }
 
+    func testDirectBatchSplitsWhenProviderRejectsContextLength() async throws {
+        let root = tempRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = JobStore(rootURL: root)
+        let base = MockLMStudioTransport(chatResponses: [
+            #"{"sentences":[{"id":1,"translation":"一只鸟。"}]}"#,
+            #"{"sentences":[{"id":2,"translation":"又一只鸟。"}]}"#
+        ])
+        let transport = ObservedChatTransport(base: base, beforeReply: { user in
+            let input = Self.input(user)
+            if input.contains("A bird") && input.contains("Another bird") { throw LMStudioError.providerContextExceeded }
+        })
+        let engine = pipeline(store, transport)
+        let settings = AppSettings(provider: .vllm)
+        let job = try await engine.createJob(name: "Context", sources: [.init(name: "01.txt", text: "A bird.\n\nAnother bird.")],
+            series: false, settings: settings)
+        let result = try await engine.run(jobID: job.id, settings: settings)
+        XCTAssertEqual(result.status, .completed)
+        XCTAssertEqual(try inputs(base).map { try ids(in: $0) }, [[1], [2]])
+        XCTAssertEqual(result.chunks[0].finalTranslation, "一只鸟。\n\n又一只鸟。")
+    }
+
     func testDirectBatchCanEnableModelReviewAndUseItsRevision() async throws {
         let root = tempRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -2925,10 +2963,10 @@ private final class LocalSSEHTTPServer: @unchecked Sendable {
     private let responseFragments: [Data]
     private var listeningPort: UInt16?
 
-    init(body: Data, splitOffsets: [Int] = []) throws {
+    init(body: Data, splitOffsets: [Int] = [], statusLine: String = "200 OK") throws {
         listener = try NWListener(using: .tcp, on: .any)
         guard let marker = body.range(of: Data("你".utf8)) else { throw LMStudioError.invalidResponse }
-        let header = Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
+        let header = Data("HTTP/1.1 \(statusLine)\r\nContent-Type: text/event-stream\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n".utf8)
         let offsets = Set([marker.lowerBound + 1] + splitOffsets).filter { $0 > 0 && $0 < body.count }.sorted()
         var fragments: [Data] = []
         var start = 0

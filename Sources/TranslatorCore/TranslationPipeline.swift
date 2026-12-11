@@ -1072,6 +1072,9 @@ public struct TranslationPipeline: Sendable {
                     onEvent(.log(jobID: jobID, message: message))
                     lastFailure = message
                     response = .init(sentences: [])
+                } catch LMStudioError.providerContextExceeded {
+                    lastFailure = "模型服务报告本批输入超出实际上下文。"
+                    response = .init(sentences: [])
                 } catch where isRecoverableGenerationError(error) {
                     let missing = plan.sentences.map(\.id).filter { accepted[$0] == nil }
                     throw BatchCoverageFailure(chunkIndex: chunk.index, missingIDs: missing, tokens: tokens,
