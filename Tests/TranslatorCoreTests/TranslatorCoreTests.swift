@@ -2107,6 +2107,13 @@ final class PlannerProviderSecurityAndDiaryTests: XCTestCase {
         let reviewerPrompt = PromptBuilder.reviewer(chunk: finished.chunks[0], translation: "结城遥前往星灯会。", guide: guide, settings: settings, qualityFindings: [])
         XCTAssertFalse(reviewerPrompt.user.contains("叙述：；"))
         XCTAssertFalse(reviewerPrompt.user.contains("：；"))
+
+        var edited = finished
+        edited.guide?.terms.append(GlossaryEntry(source: "王都", target: "王都", category: "地名"))
+        try await store.save(edited)
+        let markdown = try String(contentsOf: root.appendingPathComponent("jobs/\(edited.id.uuidString)/guide.md"), encoding: .utf8)
+        XCTAssertTrue(markdown.contains("- 星灯会 → 星灯会\n"))
+        XCTAssertTrue(markdown.contains("- 王都 → 王都（地名）"))
     }
 
     func testResumedParallelOutlineDiscardsMismatchedWindowBoundaries() async throws {

@@ -169,7 +169,10 @@ public actor JobStore {
             let detail = [character.role, character.voice].filter { !$0.isEmpty }.joined(separator: "；")
             return detail.isEmpty ? "- \(character.source) → \(character.target)" : "- \(character.source) → \(character.target)：\(detail)"
         }
-        lines += ["", "## 专名"] + guide.terms.map { "- \($0.source) → \($0.target)" }
+        lines += ["", "## 专名"] + guide.terms.map {
+            let category = $0.category.trimmingCharacters(in: .whitespacesAndNewlines)
+            return category.isEmpty || category == "其他" ? "- \($0.source) → \($0.target)" : "- \($0.source) → \($0.target)（\(category)）"
+        }
         lines += ["", "## 翻译守则"] + guide.rules.enumerated().map { "\($0.offset + 1). \($0.element)" }
         return lines.joined(separator: "\n") + "\n"
     }
